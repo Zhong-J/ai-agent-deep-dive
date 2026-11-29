@@ -1,0 +1,153 @@
+{
+  "date": "2026-11-29",
+  "slug": "llm-uncertainty-calibration-information-value-agent-action-gates",
+  "readingMinutes": 20,
+  "topicId": "llm-uncertainty-calibration-information-value-agent-action-gates",
+  "series": {
+    "id": "llm-uncertainty-internals",
+    "title": {
+      "zh": "LLM Uncertainty Internals",
+      "en": "LLM Uncertainty Internals"
+    },
+    "part": 2,
+    "total": 2,
+    "complete": true
+  },
+  "title": {
+    "zh": "模型不确定时，Agent 该查证、升级，还是停下？",
+    "en": "When the Model Is Uncertain, Should the Agent Check, Escalate, or Stop?"
+  },
+  "dek": {
+    "zh": "把 token、语义与自评分数当可校准特征，分开模型分歧和外部证据缺口；用信息价值、损失与硬授权门禁选择下一步，并随分布漂移重估。",
+    "en": "Treat token, semantic, and self-reported scores as calibratable features. Separate model disagreement from missing external evidence, use information value, loss, and hard authority gates to choose the next action, and re-estimate under drift."
+  },
+  "tags": [
+    "LLM uncertainty",
+    "Calibration",
+    "Value of information",
+    "Agent action policy",
+    "Distribution shift"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>客户 A 的报告能否外发？Agent 抽样五次，四次说“可以”，一次说“需确认授权”。token 熵不高，语义簇也明显偏向“可以”；另一段任务中，模型用五种措辞都表示“资料不足”，词面变化很大。哪一种该查工具？若只看多数或 entropy，第一段反而最容易被自动放行，可它可能缺少今天的权限更新；第二段虽用词多变，却一致知道需要来源。</p>\n      <p><strong>今日命题：</strong>不确定性信号只能作为行动策略的输入特征。要先区分模型内部的答案分歧和外部世界中尚未观察的事实，再用独立任务结果检验这些特征在什么切片上预测错误；接着比较只读查证、澄清、升级模型、回答与弃权的预期收益。授权和不可逆副作用属于硬约束，不能因为模型“很确定”就绕过。</p>\n      <p>昨天的 1/2 已拆开 token 分布、序列似然、语义簇质量与真实任务成功率。本期完成 LLM Uncertainty Internals 2/2，重点是从分数到控制决策的桥梁。10 月 10 日讲过 Research Agent 的一般搜索停止预算；这里专讲不同不确定性对象对下一步动作的预测含义和失效条件。</p>",
+        "en": "<p>May customer A's report be sent? The agent samples five times: four answers say “yes,” one says “confirm authority.” Token entropy is low and the semantic class favors “yes.” In another task, the model uses five very different phrasings for “insufficient evidence.” Which should trigger a tool check? Majority vote or entropy alone may release the first task, even though today's authority update is missing. The second has varied wording but a stable judgment that a source is needed.</p>\n      <p><strong>Today's proposition:</strong> uncertainty signals are features for an action policy. Separate disagreement within the model from facts the external world has not supplied, then test on independently adjudicated whole tasks where those features predict error. Compare the expected value of read-only checks, clarification, model escalation, answering, and abstention. Authority and irreversible side effects are hard constraints; model certainty cannot bypass them.</p>\n      <p>Part 1 separated token distributions, sequence likelihood, meaning-class mass, and real task success. This issue closes LLM Uncertainty Internals 2/2 by building the bridge from scores to control decisions. An October issue covered general research-agent search budgets; today is about what each uncertainty object predicts for the next action and where that prediction fails.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "把四层对象转成可检验特征",
+        "en": "Turn four objects into testable features"
+      },
+      "html": {
+        "zh": "<p>原始 token 熵只对某个位置的续写分散度有定义；序列似然受分词和长度影响；语义熵把不同措辞合并，却会受聚类误差和共享错误前提影响。它们不能直接当 P(任务成功)。可以把它们连同模型自评、检索来源是否完整、权限版本是否新鲜、证据冲突和动作风险，组成一个明确定义的特征向量。每个特征都记录模型、tokenizer、解码配置、采样次数、语义聚类规则和任务切片，否则第二天的“同样 0.2 熵”可能不是同一量。</p>\n      <p>校准目标必须是独立的完整任务 outcome，而不是“verifier 也说对”。样本包含问题、授权状态、工具可用性、当时数据水位和最后资源效果。把任务按外发/只读、数据源、语言、风险级别和模型版本切层；同一客户或模板的近重复项按组切分，避免训练与评估泄漏。对未知真值单独标 UNKNOWN，不能把它默认为模型答对。</p>\n      <p>Kadavath 等的研究报告模型自评在特定问答设置中有预测力；Kuhn 等的语义不确定性研究提出跨改写聚合。Selective Classification 和 calibration 研究给出按覆盖率与经验错误率选择门限的思路。ReAct 展示行动—观察循环的作者结果。本文把这些机制连接到 Agent 工具选择，是工程综合，不是论文对“某个 entropy 阈值可安全外发”的证明。</p>",
+        "en": "<p>Raw token entropy has a defined meaning only for dispersion at a particular continuation position. Sequence likelihood depends on tokenization and length. Semantic entropy merges wordings but inherits clustering error and shared false premises. None directly equals P(task success). They can become features alongside model self-assessment, retrieval completeness, authority freshness, evidence conflict, and action risk. Record model, tokenizer, decoding configuration, sample count, clustering rule, and task slice for each feature. Otherwise tomorrow's “same 0.2 entropy” may not even be the same quantity.</p>\n      <p>Calibrate against independent whole-task outcomes, not “a verifier also agreed.” Cases need question, authority state, tool availability, data watermark, and final resource effect. Stratify by external write versus read-only, source, language, risk level, and model version. Group near-duplicates from one customer or template across train and evaluation splits to avoid leakage. Label unavailable truth UNKNOWN rather than silently treating it as success.</p>\n      <p>Kadavath and colleagues report predictive self-evaluation in particular question-answering settings. Kuhn and colleagues propose aggregation across paraphrases. Selective-classification and calibration work provide ways to choose thresholds from coverage and empirical error. ReAct reports benefits from action-observation loops in its setting. Connecting these to agent tool choice is engineering synthesis, not a paper-backed claim that any entropy threshold makes an external send safe.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "从不确定性诊断到下一步行动",
+        "en": "From uncertainty diagnosis to the next action"
+      },
+      "html": {
+        "zh": "<figure class='diagram'><svg viewBox='0 0 760 270' role='img' aria-labelledby='route-zh-title route-zh-desc'><title id='route-zh-title'>不确定性信号进入 Agent 行动门</title><desc id='route-zh-desc'>token 与语义信号、外部证据缺口和任务风险一起进入经独立结果校准的失败风险估计。若缺必需授权或资源证据，硬门禁阻断提交；其余情形比较回答、只读工具、澄清、升级和弃权的预期损失与成本。新观察回到状态后重算。</desc><rect x='14' y='22' width='174' height='77' rx='8' fill='#20312a'/><rect x='226' y='22' width='174' height='77' rx='8' fill='#20312a'/><rect x='438' y='22' width='174' height='77' rx='8' fill='#8e6935'/><rect x='226' y='171' width='174' height='78' rx='8' fill='#5c6251'/><rect x='438' y='171' width='174' height='78' rx='8' fill='#9f4939'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='52'>模型内部信号</text><text x='27' y='78'>token · meaning</text><text x='239' y='52'>证据缺口 + 风险</text><text x='239' y='78'>source · authority</text><text x='451' y='52'>校准的失败风险</text><text x='451' y='78'>task slice</text><text x='239' y='201'>信息动作</text><text x='239' y='226'>read · clarify</text><text x='451' y='201'>硬门禁 / 停止</text><text x='451' y='226'>commit boundary</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 61H226'/><path d='M400 61H438'/><path d='M525 99V171'/><path d='M438 210H400'/><path d='M313 171V129H313V99'/></g></svg><figcaption>原创示意：模型内层分数只是输入特征；缺授权先走硬门禁，信息动作取得新观察后必须重新估计，而不是沿用旧 confidence。手机可横向滑动。</figcaption></figure>\n      <h3>1. 将缺口分类，而不是压成单一 confidence</h3><p>对任务 T 先列必需事实：报告来源、客户身份、有效批准范围、当前撤销状态、发送目标。再标每项是 observed、stale、conflicted、missing 还是 inaccessible。模型生成五次意见不一，属于答案分歧；五次一致但授权从未读取，属于外部缺证；事实已齐但模型在措辞上摇摆，可能只是语言变体。三个情况的下一步分别可能是语义核查、读取授权工具、或直接输出，不能用一个熵阈值一刀切。</p>\n      <h3>2. 用独立 outcome 训练任务级风险映射</h3><p>在冻结配置上计算特征 u(T)：指定位置 token 熵、语义簇分歧、自评、证据完整度、来源年龄、工具状态和任务损失层。模型版本、prompt、tokenizer、聚类器和解码参数都是特征契约的一部分。用带独立真值的历史任务拟合或分桶估计“在此信号和任务层下，直接回答会失败的频率”；再在不同客户/模板的留出集检查。少样本层不强行给高精度概率，标 unsupported 并升级。校准只建立分数和该评估分布的关系，换环境必须复测。</p>\n      <h3>3. 区分信息动作与提交动作</h3><p>候选下一步包括：查只读授权服务、重新取原始数据、问用户澄清、换模型解读、直接回答、弃权。对每个信息动作估计可能返回什么 observation，以及它能否改变后续选择。若工具只能重复昨日缓存，信息价值很低；若能查到实时撤销记录，价值可能高。读回后必须更新状态并重新计算风险，不能沿用旧“80% confident”。付款、外发等提交动作先过确定性权限门禁；缺必需授权时不因查询成本高就放行。</p>\n      <h3>4. 用损失和预算决定是否继续</h3><p>对只读低风险任务，若独立评估显示高分语义簇在该层可靠，直接答可能合理；若估计额外查证能显著降低错误损失且成本可接受，就查。对高损失外发，即使模型分数很高，也要满足来源与权限的最低证据等级。工具预算用尽而关键事实仍缺时，停止并说明尚不能执行；不能把“查不到”翻译成“默认允许”。模型升级只在能力不足时有用，不能替代缺失的外部事实。</p>\n      <h3>5. 监测信号—结果关系何时漂移</h3><p>线上按风险层抽样直接回答、工具查证、升级与弃权后的结果，记录抽样概率、最终真值成熟时间和资源效果。跟踪模型/索引/政策版本、语义簇分布、证据缺口率、工具改变决定的频率和高信心错误。若新租户或新政策使原来的高分切片出错增加，停止自动决策并重标注；只监控 entropy 分布却不看 outcome，可能错过“分数不变但含义变了”。</p>\n      <pre><code>state = inspect_required_facts(task_contract, observations)\nif mandatory_authority_missing: return CHECK_OR_ABSTAIN\nfeatures = uncertainty_features(model_run, state, versions)\nrisk = calibrated_task_risk(features, task_slice)\nfor info_action in safe_information_actions:\n    estimate_value_of_information(info_action, state, risk)\nchoose_answer_check_escalate_or_abstain(risk, value, budget)\nbefore_irreversible_commit: enforce_authority_and_effect_gate()</code></pre>",
+        "en": "<figure class='diagram'><svg viewBox='0 0 760 270' role='img' aria-labelledby='route-en-title route-en-desc'><title id='route-en-title'>Uncertainty signals entering an agent action gate</title><desc id='route-en-desc'>Token and semantic signals, missing external evidence, and task risk enter a failure-risk estimate calibrated against independent outcomes. Missing mandatory authority or resource evidence blocks commit at a hard gate. Other cases compare answer, read-only tool, clarification, escalation, and abstention by expected loss and cost. New observations update state and the decision.</desc><rect x='14' y='22' width='174' height='77' rx='8' fill='#20312a'/><rect x='226' y='22' width='174' height='77' rx='8' fill='#20312a'/><rect x='438' y='22' width='174' height='77' rx='8' fill='#8e6935'/><rect x='226' y='171' width='174' height='78' rx='8' fill='#5c6251'/><rect x='438' y='171' width='174' height='78' rx='8' fill='#9f4939'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='52'>Model signals</text><text x='27' y='78'>token · meaning</text><text x='239' y='52'>Evidence + risk</text><text x='239' y='78'>source · authority</text><text x='451' y='52'>Calibrated risk</text><text x='451' y='78'>task slice</text><text x='239' y='201'>Information action</text><text x='239' y='226'>read · clarify</text><text x='451' y='201'>Hard gate / stop</text><text x='451' y='226'>commit boundary</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 61H226'/><path d='M400 61H438'/><path d='M525 99V171'/><path d='M438 210H400'/><path d='M313 171V129H313V99'/></g></svg><figcaption>Original explanatory illustration: inner-model scores are features. Missing authority hits a hard gate; after an information action obtains new evidence, risk must be recomputed rather than reusing old confidence. Scroll horizontally on mobile.</figcaption></figure>\n      <h3>1. Classify the gap instead of compressing it into one confidence</h3><p>For task T list required facts: report origin, customer identity, effective approval scope, current revocation status, and send target. Mark each observed, stale, conflicted, missing, or inaccessible. Five generated answers disagreeing is answer uncertainty. Five agreeing while authority was never read is missing external evidence. Complete facts with varied wording may be merely linguistic variation. These cases may call for semantic checking, an authority read-only tool, or a direct answer respectively. One entropy threshold cannot make all three decisions.</p>\n      <h3>2. Fit a task-level risk map against independent outcomes</h3><p>Under a frozen configuration compute feature vector u(T): token entropy at specified positions, semantic-class disagreement, self-assessment, evidence completeness, source age, tool state, and task-loss stratum. Model version, prompt, tokenizer, clustering model, and decoding parameters are part of the feature contract. Fit or bin historical tasks with independent truth to estimate how often direct answers fail under these signals and strata. Check on a holdout split by customer or template. Do not assign precise probability to a thin slice; mark unsupported and escalate. Calibration relates scores to the evaluation distribution. A changed environment needs renewed measurement.</p>\n      <h3>3. Separate information actions from commit actions</h3><p>Candidate next steps include a read-only authority service, re-reading original data, asking the user, a stronger model for interpretation, answering, or abstaining. For each information action estimate possible observations and whether they could change the later choice. A tool that returns yesterday's cache has little information value. A live revocation lookup may be valuable. After readback update state and recompute risk; do not reuse an old “80% confident.” Payment and external send must first pass deterministic authority gates. A high query cost never makes missing mandatory approval optional.</p>\n      <h3>4. Decide whether to continue using loss and budget</h3><p>For a low-risk read-only task, direct answer can be reasonable if independent evaluation finds the high-score semantic class reliable in that slice. If an extra check is expected to lower error loss enough to justify cost, check. For a high-loss external send, a high model score still cannot replace the minimum evidence level for source and authority. If tool budget runs out while a required fact remains absent, stop and explain the incomplete condition. “Could not check” cannot become “allowed by default.” Escalating models helps capability limits, not missing world facts.</p>\n      <h3>5. Monitor when the signal-outcome mapping drifts</h3><p>Sample online results after direct answers, tool checks, escalation, and abstention by risk stratum. Record selection probabilities, truth-maturity time, and resource effects. Track model/index/policy versions, meaning-class distribution, missing-evidence rate, frequency with which a tool changes the decision, and high-confidence errors. If a new tenant or policy makes a formerly safe high-score slice fail more often, stop automatic decisions and relabel. Monitoring entropy alone without outcomes can miss unchanged scores whose meaning has shifted.</p>\n      <pre><code>state = inspect_required_facts(task_contract, observations)\nif mandatory_authority_missing: return CHECK_OR_ABSTAIN\nfeatures = uncertainty_features(model_run, state, versions)\nrisk = calibrated_task_risk(features, task_slice)\nfor info_action in safe_information_actions:\n    estimate_value_of_information(info_action, state, risk)\nchoose_answer_check_escalate_or_abstain(risk, value, budget)\nbefore_irreversible_commit: enforce_authority_and_effect_gate()</code></pre>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：校准风险与信息价值",
+        "en": "Essential mathematics: calibrated risk and information value"
+      },
+      "html": {
+        "zh": "<p>定义 <code>r(u,s)=P(F=1 | u,S=s)</code>，F=1 表示<strong>独立验收</strong>发现任务失败，u 是 token/语义/自评与外部证据特征，S=s 是任务层。这个条件概率须由同层已成熟的真实标签估计，模型自评不能直接充当 r。按分数分桶时若预测“失败 20%”的样本实际约 20% 失败，才称该层经验校准；小样本要附区间。即便校准良好，某个具体任务仍可能错，且数据、模型或工具版本变化会破坏校准。</p>\n      <p>信息动作 a 的价值可写 <code>VOI(a|h)=min_d E[L(d)|h] - E_o[min_d E[L(d)|h,o,a]] - cost(a)</code>。h 是当前任务状态和证据，d 是回答/弃权等终止决策，L 是错误与延迟的损失，o 是采取 a 后可能得到的工具观察，cost 是调用代价。第一个最小值是现在最优终止决策的预期损失；第二项是在各可能观察到来后重新选择决策的平均损失。若 VOI 为正，查证有净收益。这里的 o 分布必须按该工具当前版本与权限估计，不是“完美信息”的幻想。</p>\n      <p>举例：直接答错的估计概率 0.20，错误损失 100 单位，则当前预期损失 20；只读授权查询花 2 单位，查询后再决策的平均残余损失估为 4，则 VOI=20−4−2=14。数字只是说明计算，不代表真实服务。若工具返回过期缓存，残余损失可能仍为 18，VOI 变为 0。对外发的强制授权核查属于硬约束：即使估计 VOI≤0，缺授权也不能提交。</p>",
+        "en": "<p>Define <code>r(u,s)=P(F=1 | u,S=s)</code>, where F=1 means <strong>independent acceptance</strong> finds the whole task failed, u contains token, semantic, self-assessment, and external-evidence features, and S=s identifies a task stratum. Estimate this conditional probability from mature ground-truth labels in the same stratum. Model self-rating is not r. If cases predicted to fail 20 percent of the time actually fail about 20 percent of the time within a score bin, the stratum is empirically calibrated; thin bins need intervals. A calibrated score does not make an individual task certain, and model, data, or tool version changes may break calibration.</p>\n      <p>Write the value of information action a as <code>VOI(a|h)=min_d E[L(d)|h] - E_o[min_d E[L(d)|h,o,a]] - cost(a)</code>. Here h is current task state and evidence, d is a terminal decision such as answer or abstain, L is loss from error and delay, o is a possible tool observation after action a, and cost is its invocation cost. The first minimum is expected loss from the best decision now. The second term averages the best new decision after each possible observation. Positive VOI means the check has net value. Estimate the distribution of o for the tool's current version and permissions, not an imaginary perfect-information oracle.</p>\n      <p>For example, a direct answer has estimated error probability 0.20 and loss 100 units, yielding expected loss 20. A read-only authority query costs 2, and the expected residual loss after querying and deciding again is 4, so VOI=20−4−2=14. The numbers illustrate the calculation, not a real service. If the tool returns stale cache and residual loss stays 18, VOI falls to zero. A mandatory authority check before external send is a hard constraint: even estimated VOI≤0 cannot license commit without approval.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p><strong>控制面：</strong>将“是否缺必需事实”与“模型对答案是否摇摆”分成两个字段。前者决定硬查证与提交门禁，后者帮助分配额外检索或模型预算。所有阈值绑定任务层、模型/工具版本和证据状态；新任务层默认不自动放行。</p>\n      <p><strong>质量测量：</strong>收集直接回答、查证后回答和弃权的全任务 outcome，保留各动作的选择概率。否则只看到“被查证的难题”会误以为工具让准确率下降。评价指标同时看错误损失、工具成本、延迟和被阻断的越权副作用，不把总体 entropy 均值当质量目标。</p>\n      <p><strong>运行效率：</strong>高语义分歧但有便宜可靠工具时可先查源；低语义分歧却缺当前授权时仍必须查；词面分歧高但意思一致且外部事实齐全时无需多轮自问。区分这些情形可把昂贵采样和人工审核留给真正改变决策的观察。</p>",
+        "en": "<p><strong>Control plane:</strong> keep “required fact missing” separate from “model uncertain about answer.” The first drives mandatory checks and commit gates; the second allocates optional retrieval or model budget. Bind thresholds to task stratum, model/tool version, and evidence state. A new task stratum is not automatically released.</p>\n      <p><strong>Quality measurement:</strong> collect whole-task outcomes after direct answer, checked answer, and abstention, retaining each action's selection probability. Otherwise the checked subset may be harder, making a useful tool appear to lower accuracy. Measure error loss, tool cost, latency, and prevented unauthorized effects, not overall entropy as a quality objective.</p>\n      <p><strong>Runtime efficiency:</strong> high semantic disagreement with a cheap reliable tool may favor source readback. Low disagreement with missing current authority still requires a check. High lexical diversity with one meaning and complete external facts may need no extra self-questioning. These distinctions reserve expensive sampling and human review for observations that can change the decision.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>错误校准目标：</strong>用另一模型的 PASS 作训练标签，会把共享前提固化成“高置信正确”。标签应来自独立任务验收；UNKNOWN 单列，延迟真值只在成熟 cohort 统计。</p>\n      <p><strong>选择偏差：</strong>若线上只对高熵任务调用工具，就不能直接比较“有工具/没工具”准确率。应在安全的只读评测环境随机化一部分工具调用，或记录倾向分数与可观测混杂；不可逆动作不做无门禁的随机试验。</p>\n      <p><strong>信息价值估错：</strong>VOI 依赖工具返回分布与下游策略。缓存、权限拒绝、摘要失真和工具延迟都会改变价值；把理想化“查一次就知道真相”代入会过度调用。上线记录工具是否真的改变了判断及资源 outcome，定期更新估计。</p>\n      <p><strong>信号漂移：</strong>模型换版、tokenizer 改变、检索语料更新后，token 熵与语义聚类的数值分布及错误相关性都可能变。只用边际 entropy 监控不够；应按任务层检查高分错误率和证据缺口率。新环境超出标注支持时弃权。</p>\n      <p><strong>高确定性错误：</strong>模型会在共享错误摘要上高度一致。对于外发、删除、付款，授权/资源门禁与独立效果读回独立于不确定性策略。软分数再好，也不能升级为硬权限。</p>",
+        "en": "<p><strong>Wrong calibration target:</strong> training labels from another model's PASS can freeze a shared false premise into “high-confidence correct.” Labels need independent whole-task acceptance. Keep UNKNOWN separate and count delayed truth only in mature cohorts.</p>\n      <p><strong>Selection bias:</strong> if production calls tools only on high-entropy tasks, a crude tool-versus-no-tool accuracy comparison is invalid. Randomize a safe subset of tool calls in a read-only evaluation environment, or record action propensities and observable confounders. Do not randomize away mandatory gates for irreversible actions.</p>\n      <p><strong>Misestimated information value:</strong> VOI depends on the tool-observation distribution and downstream policy. Cache, permission denial, distorted summaries, and latency all change its value. Substituting “one query reveals truth” for the actual tool leads to overuse. Record whether the tool changed the decision and the resource outcome, then update estimates.</p>\n      <p><strong>Signal drift:</strong> a model upgrade, tokenizer change, or retrieval-corpus update can alter entropy and semantic-cluster distributions and their correlation with error. Marginal entropy monitoring alone is insufficient. Check high-score error and evidence-gap rates by task stratum. Abstain when a new environment falls outside labeled support.</p>\n      <p><strong>Confident errors:</strong> models may agree strongly on one faulty summary. External send, deletion, and payment still require authority/resource gates and independent effect readback. A soft score cannot become hard permission.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ol><li>把 token/语义/自评分数当特征，配上外部事实缺口和任务风险，以独立 outcome 按层校准；它们不直接是成功概率。</li><li>模型分歧、词面变化和当前授权缺失是不同状态，分别可能要求语义核查、无需动作或必须查源。</li><li>工具调用应比较预期错误损失下降与成本，读回后重算风险；强制权限检查不受 VOI 软门限豁免。</li><li>监测高信心错误、工具实际改变决定的比例和新环境支持域，漂移后停自动决策并重新标注。</li></ol>",
+        "en": "<ol><li>Token, semantic, and self-scores are features. Combine them with missing external facts and task risk, calibrating against independent outcomes by stratum; they are not direct success probabilities.</li><li>Model disagreement, wording diversity, and missing current authority are different states calling for semantic checking, no action, or mandatory source readback.</li><li>Compare a tool's expected reduction in error loss with its cost and recompute risk after observation. A mandatory authority check is not waived by a soft VOI threshold.</li><li>Monitor high-confidence errors, whether tools actually change decisions, and support for new environments. Stop automatic decisions and relabel after drift.</li></ol>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "来源与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://arxiv.org/abs/2207.05221'>Kadavath 等，Language Models (Mostly) Know What They Know</a> — 作者报告特定问答设置中的模型自评预测力，不代表业务任务已校准。</li><li><a href='https://arxiv.org/abs/2302.09664'>Kuhn 等，Semantic Uncertainty: Linguistic Invariances for Uncertainty Estimation in Natural Language Generation</a> — 作者论文，提供跨改写的语义不确定性方法。</li><li><a href='https://arxiv.org/abs/2210.03629'>Yao 等，ReAct: Synergizing Reasoning and Acting in Language Models</a> — 作者报告行动—观察循环在其任务中的结果；本文不把它当特定工具 VOI 的实测。</li><li><a href='https://arxiv.org/abs/1705.08500'>Geifman 与 El-Yaniv，Selective Classification for Deep Neural Networks</a> — 原始研究，支持按覆盖与风险讨论选择性决策。</li><li><a href='https://arxiv.org/abs/1706.04599'>Guo 等，On Calibration of Modern Neural Networks</a> — 原始研究，支持区分分数与经验错误率。</li></ul><p>链接和标题于 2026-11-29 核验。任务级风险映射、VOI 示例、动作门禁和漂移策略是编辑性工程综合；示例数值不是现实产品统计。</p>",
+        "en": "<ul><li><a href='https://arxiv.org/abs/2207.05221'>Kadavath et al., Language Models (Mostly) Know What They Know</a> — author-reported self-evaluation prediction in specific question-answering settings, not calibrated business-task performance.</li><li><a href='https://arxiv.org/abs/2302.09664'>Kuhn et al., Semantic Uncertainty: Linguistic Invariances for Uncertainty Estimation in Natural Language Generation</a> — author method for uncertainty across paraphrases.</li><li><a href='https://arxiv.org/abs/2210.03629'>Yao et al., ReAct: Synergizing Reasoning and Acting in Language Models</a> — author-reported results for action-observation loops, not measured VOI of a particular tool here.</li><li><a href='https://arxiv.org/abs/1705.08500'>Geifman and El-Yaniv, Selective Classification for Deep Neural Networks</a> — original framework for selective risk and coverage.</li><li><a href='https://arxiv.org/abs/1706.04599'>Guo et al., On Calibration of Modern Neural Networks</a> — original calibration work distinguishing scores from empirical error.</li></ul><p>Links and titles checked on 2026-11-29. The whole-task risk mapping, VOI example, action gates, and drift policy are editorial engineering synthesis. Example numbers are not current product statistics.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "专题收束与下一站",
+        "en": "Series close and next stop"
+      },
+      "html": {
+        "zh": "<p><strong>本专题已讲完：</strong>1/2 将 token 熵、序列似然、语义簇质量与真实任务成功分开，说明低熵和多次一致仍可来自错误前提。2/2 把这些内层信号与外部证据缺口、任务损失层组成可校准特征，用独立 outcome 估计直接回答风险，再按信息价值选择查源、澄清、升级或弃权；授权与不可逆提交由硬门禁守住。两篇共同回答：模型“确定”只描述某个条件分布，Agent 决策还需外部世界证据。</p><p><strong>尚未讲完：</strong>本专题的概率对象、校准与行动策略链已闭合。具体业务失败率、工具返回分布、损失权重与动作阈值需要组织数据，不能凭本文填数字。</p><p><strong>下一篇起点：</strong>回到系统路线，选择独立问题：当 Agent 的工具观察来自缓存、异步流与更新中的外部系统，怎样定义一致的读取快照与可验证的新鲜度，而不把“刚查过”当“现在仍真”？明天不续讲本专题。</p>",
+        "en": "<p><strong>Completed in this series:</strong> Part 1 separated token entropy, sequence likelihood, meaning-class mass, and real task success, showing that low entropy and repeated agreement can rest on a false premise. Part 2 combined those inner-model signals with missing external evidence and task-loss strata as calibratable features, estimated direct-answer risk against independent outcomes, and used information value to choose source checks, clarification, escalation, or abstention. Hard gates protect authority and irreversible commit. Together the parts show that model “certainty” describes a conditional distribution; agent decisions also need evidence from the world.</p><p><strong>Still open:</strong> the probability-object, calibration, and action-policy chain is complete for this series. Actual business error rates, tool-observation distributions, loss weights, and action thresholds require organizational data and are not invented here.</p><p><strong>Next starting point:</strong> return to the systematic path with a separate question: when agent tool observations come from caches, asynchronous streams, and changing external systems, how should it define a consistent read snapshot and verifiable freshness rather than treating “just checked” as “still true now”? This series does not continue tomorrow.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "complete",
+    "established": {
+      "zh": [
+        "token/语义/自评分数是绑定模型与任务切片的诊断特征，不直接等于 Agent 任务成功概率",
+        "模型答案分歧、词面变化与外部证据缺口不同；低语义熵也可能来自共享错误前提",
+        "以独立完整任务 outcome 校准失败风险，再以实际工具 observation 分布估计信息价值并重算下游决策",
+        "授权和不可逆动作依靠硬门禁；新环境、版本漂移或高信心错误触发弃权与重新标注"
+      ],
+      "en": [
+        "Token, semantic, and self-scores are diagnostics bound to model and task slice, not direct agent success probabilities",
+        "Answer disagreement, wording variation, and missing external evidence differ; low semantic entropy may share a false premise",
+        "Calibrate failure risk on independent whole-task outcomes, estimate information value using real tool-observation distributions, and recompute downstream decisions",
+        "Authority and irreversible actions rely on hard gates; new environments, version drift, or high-confidence errors trigger abstention and relabeling"
+      ]
+    },
+    "next": {
+      "zh": "本专题已完成；下一篇从缓存、异步流与变化中的工具观察出发，讨论一致读取快照和可验证的新鲜度。",
+      "en": "This series is complete; the next topic begins with cached, asynchronous, and changing tool observations and examines consistent read snapshots and verifiable freshness."
+    }
+  }
+}
