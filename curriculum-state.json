@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-11-29",
-  "latestIssueDate": "2026-11-29",
+  "generatedAt": "2026-11-30",
+  "latestIssueDate": "2026-11-30",
   "completedTopics": [
     "llm-uncertainty-calibration-information-value-agent-action-gates",
     "agent-verifier-calibration-selective-risk-escalation-online-audit",
@@ -64,6 +64,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-11-30",
+      "topicId": "agent-tool-observation-freshness-cache-revisions-stream-watermarks",
+      "seriesId": "agent-observation-freshness-internals",
+      "part": 1,
+      "complete": false
+    },
     {
       "date": "2026-11-29",
       "topicId": "llm-uncertainty-calibration-information-value-agent-action-gates",
@@ -597,5 +604,26 @@
       "complete": false
     }
   ],
-  "pendingSeries": null
+  "pendingSeries": {
+    "id": "agent-observation-freshness-internals",
+    "nextPart": 2,
+    "established": {
+      "zh": [
+        "工具调用时间、源事件/提交时间、缓存验证时间和客户端收到时间不同，observedAt 不能证明源当前状态",
+        "HTTP fresh 只允许缓存复用，ETag 校验特定表示，不自动证明业务授权仍有效",
+        "流式 watermark 是 event-time 处理进度估计，迟到和撤回策略决定其边界，不是当前世界快照",
+        "单条观察需绑定源 revision、scope、缓存路径和源时效合同；无源租约时读时有效不推出提交时有效"
+      ],
+      "en": [
+        "Tool-call time, source event/commit time, cache validation time, and client receipt time differ; observedAt does not prove current source state",
+        "HTTP fresh permits cache reuse and an ETag validates one representation; neither automatically proves business authority remains valid",
+        "A stream watermark estimates event-time processing progress, bounded by lateness and retraction policy, not a current-world snapshot",
+        "One observation binds source revision, scope, cache path, and source validity contract; without a source lease, read-time validity does not imply commit-time validity"
+      ]
+    },
+    "next": {
+      "zh": "Agent Observation Freshness Internals 2/2：从 r7/r8 撤销案例出发，设计源侧条件提交、再验证、失效传播、重试与 check-to-use 竞态测试。",
+      "en": "Agent Observation Freshness Internals 2/2: start from r7/r8 revocation and design source-side conditional commit, revalidation, invalidation propagation, retries, and check-to-use race tests."
+    }
+  }
 }

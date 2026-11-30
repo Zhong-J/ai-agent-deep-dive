@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>Agent 刚查过工具，为什么结果现在可能已经失效？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Agent Observation Freshness Internals · 第 1/2 篇</p>
+      <h1>Agent 刚查过工具，为什么结果现在可能已经失效？</h1>
+      <p class="dek">拆开源版本、HTTP 缓存新鲜度、业务有效期与流式 watermark：工具成功返回只能证明某次观察，无法自动给当前行动一张有效授权凭证。</p>
+      <div class="issue-meta"><span>2026-11-30</span><span>约 20 分钟</span><span>Tool observations / Cache freshness / Source revisions / Watermarks / Time-of-check/time-of-use</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>10:00，客户 A 的报告外发批准为版本 r7，Agent 的权限工具读到“允许”。10:02，合规人员撤销批准，源系统写成 r8。10:04，Agent 再调用同一工具，得到 HTTP 200 和“允许”；这个响应来自仍在 max-age 内的缓存。模型知道自己“刚查过”，于是准备发送。工具调用发生在 10:04，但内容对应的是 10:00 的源快照。调用新近、缓存新鲜与业务授权有效，是三件不同的事。</p>
+      <p><strong>今日命题：</strong>一条工具观察要能支撑下一步行动，必须说明它观察的是哪个实体/范围、哪个源版本、何时在源生效、何时被缓存/转发、在什么合同下仍可用。HTTP freshness 是复用响应的协议规则，不是“源绝无更新”的承诺；流式 watermark 表示事件时间处理进度，也不是当前世界快照。没有源侧的版本或有效期保证，Agent 不能从“刚收到响应”推出“现在仍真”。</p>
+      <p>11 月 18 日已讲过多个工具结果怎样对齐实体、版本与一致性切面；这里聚焦单条观察跨越源、缓存和异步流时，它的时效承诺到底是什么。明天再讨论把这些观察用于提交时的条件写、重新验证和冲突处理。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>把 Observation Envelope 放到时间线上</h2></header>
+        <div class="section-copy"><p>Agent runtime 通常把工具返回的 JSON 送进模型上下文。模型看到“允许”和“10:04 调用成功”，会把它写成当前事实；但上下文不是时间机器，观察也不是持续订阅。11 月 18 日的 observation envelope 保存 entity、scope、eventTime、observedAt 与 resourceVersion，解决跨工具拼接时的适用性。今天进一步追问：这些字段由谁签发、针对哪个时钟、代表“源已经处理到哪里”还是“客户端何时收到”？只存一个 observedAt 不能回答。</p>
+      <p>HTTP Caching 规范中的 fresh response 可以不联系源而复用，年龄与 freshness lifetime 由缓存协议计算。ETag 是特定资源表示的 validator，可用于条件请求；它不自动跨资源传播，也不表示批准不可撤销。异步数据的 event time 是事件被赋予的业务时间，processing time 是系统处理它的时间；Dataflow 模型以 watermark 表达处理进度估计。若合规撤销事件晚到，Agent 在 watermark 以前或以后看到的“当前授权”都取决于源的迟到处理合同，不能从一个数字猜测。</p>
+      <p>Lamport 的 happened-before 说明分布式事件只具部分顺序，两个服务的本地时间戳不等于全局一致时钟。Spanner 的论文展示了有专门时钟不确定性与事务协议时可以提供强一致语义；普通工具 API 不因返回 ISO 时间戳就获得同样保证。时间字段是证据，时间语义来自源系统合同。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>追踪源、缓存和流的时效语义</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 270' role='img' aria-labelledby='fresh-zh-title fresh-zh-desc'><title id='fresh-zh-title'>缓存新鲜与源状态有效的时间差</title><desc id='fresh-zh-desc'>源在 10:00 写入批准版本 r7，缓存保存它；10:02 源撤销为 r8，10:04 Agent 从仍符合 HTTP max-age 的缓存读到 r7 并准备行动。HTTP 的可复用期限不证明 r7 仍是业务有效授权。</desc><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M100 78H720'/><path d='M100 182H720'/><path d='M205 67V88'/><path d='M415 67V88'/><path d='M625 171V193'/></g><g fill='#20312a' font-family='sans-serif' font-size='16'><text x='14' y='83'>源状态</text><text x='14' y='187'>缓存/Agent</text></g><rect x='137' y='32' width='137' height='38' rx='7' fill='#20312a'/><rect x='347' y='32' width='137' height='38' rx='7' fill='#9f4939'/><rect x='137' y='199' width='137' height='38' rx='7' fill='#20312a'/><rect x='557' y='199' width='153' height='38' rx='7' fill='#8e6935'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='149' y='56'>10:00 · r7</text><text x='359' y='56'>10:02 · r8</text><text x='149' y='223'>缓存 r7</text><text x='569' y='223'>10:04 读 r7</text></g><g fill='#514d44' font-family='sans-serif' font-size='14'><text x='343' y='115'>批准已撤销</text><text x='513' y='155'>HTTP max-age 未过</text></g></svg><figcaption>原创示意：两条时间线的承诺不同。缓存可复用不等于源未更新；提交前需要源侧版本或授权再验证。手机可横向滑动。</figcaption></figure>
+      <h3>1. 将一次读分成四个时间</h3><p>源事件时间表示批准何时在业务上生效；源提交时间表示 r7/r8 何时被源系统接受；响应生成或验证时间表示服务何时构造/重验该表示；客户端 observedAt 只说明 Agent 何时收到字节。数据若经异步索引，还有 ingest time。不同系统的时钟可能偏移，客户端 observedAt 不能代替源提交顺序；用源签发的单调 revision 或序列号识别同一资源上的先后。</p>
+      <h3>2. 附上可判定的观察合同</h3><p>每条 observation 记录 sourceResourceId、scope、sourceRevision/ETag、query、coverage、sourceCommittedAt、responseValidatedAt、clientObservedAt、cacheControl/Age、业务 validFrom/validUntil（若源提供）、错误与原始引用。不要把客户端自己加的“有效至 10:10”伪装成源担保。若源只给布尔 allowed 而无 revision 或撤销语义，状态是“在某次读取中返回 allowed”，不是“到下单前都允许”。缓存层和工具 wrapper 必须标明是否命中缓存。</p>
+      <h3>3. 区分缓存可复用与业务仍有效</h3><p>RFC 9111 的 max-age 限定缓存可在多久内将响应视为 fresh，缓存可能不联系源。r7 即使在协议意义上 fresh，源 r8 已撤销就不能当当前授权。条件 GET 可用 If-None-Match 让源核验表示是否变化，但客户端先要知道请求抵达哪个权威源且该接口覆盖批准状态。304 只确认特定表示未变化；如果另一个政策资源也影响授权，单个 ETag 不覆盖它。对强时效的授权数据可配置不缓存或必须重验，但这些是源和缓存设计选择，不是 Agent 提示词能补救。</p>
+      <h3>4. 流式 watermark 只说明处理进度</h3><p>价格流记录 eventTime=09:59 的调价，在 10:03 才进入处理。10:04 Agent 看到 watermark=10:00，最多可按该流的迟到策略解释为“系统认为 10:00 前事件大体已到齐”；它不声称 10:04 没有新调价，也不一定承诺绝无更晚到的 09:59 事件。若窗口允许 late data、撤回旧结果或 side output，Agent 必须保留修订可能；如果源给的是物化视图 revision，应使用视图的源提交版本而非 watermark 代替。</p>
+      <h3>5. 让消费方只提出有界主张</h3><p>只读摘要可说“截至源版本 r7，记录显示允许”，同时标明后续可能变化；不可逆发送则要求当前授权的权威再验证。无统一版本跨服务时不要声称全局原子快照，按照下一动作选择需要的源级保证。若 response 缺时间/版本，明确 unknown_freshness，回源查或停在提交前。模型只消费带限定词的事实，不能把“缓存 r7”压缩成“已核验”。</p>
+      <pre><code>obs = read_tool_with_provenance(resource, scope)
+if obs.from_cache: record(cache_age, validator, max_age)
+if obs.source_revision_unknown: mark(UNKNOWN_FRESHNESS)
+if action_is_read_only: report_as_of(obs.source_revision)
+if action_is_irreversible: require_source_side_revalidation()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：新鲜度不是一个时间戳</h2></header>
+        <div class="section-copy"><p>HTTP 层可抽象为 <code>HTTPFresh(o,t) ⇔ currentAge(o,t) &lt; freshnessLifetime(o)</code>。o 是缓存表示，t 是判断时刻；currentAge 是按 RFC 的响应时间与 Age 等信息估计的年龄，freshnessLifetime 通常由源的 Cache-Control 等指令决定。这个布尔值回答“缓存现在能否按协议复用 o”，不是“源业务状态没变”。若批准在缓存 lifetime 内被撤销，HTTPFresh 仍可为真，业务有效性却为假。</p>
+      <p>业务动作 a 在时间 t 需要的主张可写 <code>Usable(o,a,t) = ScopeMatch(o,a) ∧ SourceValid(o,t) ∧ VersionSufficient(o,a)</code>。ScopeMatch 检查客户与用途，SourceValid 要有源签发的有效期/租约或现场再验证，VersionSufficient 检查动作要求的最小源 revision。若源允许随时撤销且不提供租约，旧读取无法推导 SourceValid(o,t)；这个项是 unknown，而不是根据客户端“刚读到”自动为真。公式是工程门禁的抽象，具体语义由源系统合同决定。</p>
+      <p>“检查到使用”窗口为 <code>δ=t_commit−t_read</code>，其中 t_read 是源确认某版本的时刻，t_commit 是动作提交时刻。δ 再小，若撤销可在窗口内发生，读时有效不推出提交时有效。两个不同本地时钟测得的 δ 还需考虑偏移；真正的强保证来自源侧条件提交或明确租约，而不是把 TTL 缩到 1 秒。明天展开提交协议。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>工具接口：</strong>布尔 allowed、200 OK 和客户端 observedAt 不足以做副作用门禁。工具应暴露源资源 ID、revision、授权作用域、缓存命中与验证方式；异步结果标 event time/ingest time/watermark 及迟到政策。若上游没有这些字段，runtime 不应在提示词里虚构。</p>
+      <p><strong>上下文与 memory：</strong>模型工作包和长期记忆保存“截至 r7 的批准事实”时，还要保存依赖源版本与失效条件。权限 r8 或报告版本变化后，依赖 r7 的结论需失效或重算；不能只把最新一条文字追加到上下文，让模型自己猜哪条更权威。</p>
+      <p><strong>可靠性与成本：</strong>每次都回源可降低部分陈旧风险，却增加延迟、负载与限流；可信的源租约/条件读可避免无意义重复请求。风险高的外发需要更强保证，只读探索可接受带 as-of 的结果。把 freshness 级别写进动作合同，才能按任务损失选择成本。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>缓存规则误用：</strong>“HTTP fresh”是可复用性，stale-while-revalidate 还会允许先回旧内容再后台重验。把它当实时授权会制造静默越权。应按资源风险配置缓存策略，并在工具 envelope 中标实际命中路径。</p>
+      <p><strong>时钟与来源：</strong>源事件时间可能由上游设备写入，客户端时钟也会偏。跨服务对比“10:02 比 10:01 新”不一定可证明因果。优先同源 revision 与源合同；跨源只在有共同事务/因果凭证时声称强快照。</p>
+      <p><strong>watermark 过度解释：</strong>它可帮助判断某个事件时间窗口大体处理到哪里，但不能证明当前没变化。不同流的迟到阈值不同，side output 与撤回语义也不同；将 watermark 当权限版本会漏撤销。</p>
+      <p><strong>租约幻觉：</strong>业务字段 validUntil 不等于源承诺期间绝不撤销。若政策允许紧急撤销，除非执行点会拒绝旧版本，否则旧读的“有效至”不能单独授权提交。文档要区分计划到期与不可撤销租约。</p>
+      <p><strong>过度刷新：</strong>对每个 token 生成步骤重新查一次源既昂贵又可能遭遇不一致的中间状态。把验证放到可执行动作边界，保留版本化上下文并对相关变更定向失效；明天讨论具体协议。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>“刚调用工具”只说明客户端刚收到字节；要看源 revision、作用域、缓存路径与业务时效合同。</li><li>HTTP freshness 允许响应复用，不保证源状态未变；ETag 校验的是特定表示，不能替代多资源授权。</li><li>watermark 是事件时间处理进度，不是当前世界快照；迟到与撤回策略决定它的边界。</li><li>无源租约或条件提交时，读时有效不推出提交时有效；不可逆动作需源侧再验证。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>来源与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://datatracker.ietf.org/doc/html/rfc9111'>IETF RFC 9111, HTTP Caching</a> — 规范，定义缓存年龄、新鲜度和复用语义，不规定业务授权有效性。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9110'>IETF RFC 9110, HTTP Semantics</a> — 规范，定义实体标签与条件请求的表示语义。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc5861'>IETF RFC 5861, HTTP Cache-Control Extensions for Stale Content</a> — 规范，定义 stale-while-revalidate 等扩展。</li><li><a href='https://research.google/pubs/the-dataflow-model-a-practical-approach-to-balancing-correctness-latency-and-cost-in-massive-scale-unbounded-out-of-order-data-processing/'>Akidau 等，The Dataflow Model</a> — 作者论文，提供 event time、processing time 与 watermark 背景；具体流系统迟到政策需看实现。</li><li><a href='https://www.microsoft.com/en-us/research/publication/time-clocks-ordering-events-distributed-system/'>Lamport, Time, Clocks, and the Ordering of Events in a Distributed System</a> — 原始论文，支持分布式部分顺序的边界。</li><li><a href='https://research.google/pubs/spanner-googles-globally-distributed-database/'>Corbett 等，Spanner: Google’s Globally-Distributed Database</a> — 作者论文，说明强一致时间语义需专门时钟与事务机制，不代表普通工具 API 提供同样保证。</li></ul><p>链接和标题于 2026-11-30 核验。观察合同与 Agent 行动门是编辑性工程综合；没有断言某个当前产品的缓存、watermark 或授权实现。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>已讲完、尚未讲完与下一篇</h2></header>
+        <div class="section-copy"><p><strong>今天已讲完：</strong>单条工具观察跨源、缓存和流的四种时间；HTTP freshness 与业务有效性不同；ETag 只校验特定表示；watermark 不是“现在”的证明；无源租约时读时有效不保证提交时有效。观察要带源 revision、范围、缓存路径、时效和迟到政策，模型只能提出有界 as-of 主张。</p><p><strong>尚未讲完：</strong>当行动真的要写入时，如何原子地把读取版本与提交关联？条件写遇到冲突怎样安全重试，审批撤销与异步回调如何使已编译上下文失效，如何评测 check-to-use 竞态？</p><p><strong>下一篇起点：</strong>Agent Observation Freshness Internals 2/2 从 r7/r8 撤销案例与版本化观察合同出发，设计源侧条件提交、再验证、失效传播、重试与竞态注入测试；不重讲 HTTP 缓存定义或多工具 join。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Agent Observation Freshness Internals · Part 1 of 2</p>
+      <h1>The Agent Just Queried a Tool. Why Might the Result Already Be Stale?</h1>
+      <p class="dek">Separate source revision, HTTP cache freshness, business validity, and stream watermark. A successful tool response proves an observation at a boundary, not a standing authorization for the agent’s next action.</p>
+      <div class="issue-meta"><span>2026-11-30</span><span>20 min read</span><span>Tool observations / Cache freshness / Source revisions / Watermarks / Time-of-check/time-of-use</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>At 10:00, approval to send customer A's report exists as source revision r7; the agent's authority tool reads “allowed.” At 10:02 a compliance officer revokes approval, writing r8. At 10:04 the agent calls the same tool again and receives HTTP 200 with “allowed.” The response came from a cache still inside its max-age. The model knows it “just checked” and prepares to send. The call happened at 10:04, but its content describes the source at 10:00. A recent call, an HTTP-fresh cache entry, and valid business authority are different things.</p>
+      <p><strong>Today's proposition:</strong> for one tool observation to support a later action, record which entity and scope it describes, which source revision it represents, when it became effective at the source, when it was cached or forwarded, and the contract under which it remains usable. HTTP freshness governs response reuse; it does not promise that the source has not changed. A stream watermark tracks event-time progress, not a snapshot of the current world. Without a source-side version or validity guarantee, “just received a response” does not imply “still true now.”</p>
+      <p>November 18 covered aligning entity, version, and consistent cuts across several tool results. This part narrows in on the temporal promise of one observation as it crosses source, cache, and stream boundaries. Tomorrow covers conditional writes, revalidation, and conflict handling at commit.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Put the observation envelope on a timeline</h2></header>
+        <div class="section-copy"><p>An agent runtime commonly places a tool's JSON response in model context. The model sees “allowed” and a successful 10:04 call and writes a present-tense fact. Context is not a time machine, and an observation is not a continuous subscription. November 18's observation envelope recorded entity, scope, eventTime, observedAt, and resourceVersion to judge cross-tool compatibility. Today asks who issued each field, on which clock, and whether it means “source processed up to here” or merely “client received at this time.” One observedAt cannot answer.</p>
+      <p>Under HTTP Caching, a fresh response can be reused without contacting the source. Cache age and freshness lifetime follow protocol rules. An ETag validates a representation of a particular resource for conditional requests; it does not propagate across resources or make approval irrevocable. In asynchronous systems event time is the assigned time of an event, while processing time is when a system handles it. The Dataflow model uses watermarks to express estimated event-time progress. When a revocation arrives late, what “current authority” means before or after a watermark depends on the source's late-event contract, not on guessing from one number.</p>
+      <p>Lamport's happened-before gives only a partial order across distributed events; local timestamps from two services are not a global consistent clock. The Spanner paper shows strong consistency can be built with a dedicated clock-uncertainty and transaction protocol. An ordinary tool API does not gain that guarantee by returning an ISO timestamp. Time fields are evidence; time semantics come from the source contract.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Trace temporal semantics through source, cache, and stream</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 270' role='img' aria-labelledby='fresh-en-title fresh-en-desc'><title id='fresh-en-title'>Gap between cache freshness and current source validity</title><desc id='fresh-en-desc'>The source records approval revision r7 at 10:00 and a cache stores it. The source revokes approval as r8 at 10:02. At 10:04 the agent reads cached r7, still reusable under HTTP max-age, and prepares to act. HTTP reuse lifetime does not prove r7 remains valid business authority.</desc><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M100 78H720'/><path d='M100 182H720'/><path d='M205 67V88'/><path d='M415 67V88'/><path d='M625 171V193'/></g><g fill='#20312a' font-family='sans-serif' font-size='16'><text x='14' y='83'>Source</text><text x='14' y='187'>Cache/agent</text></g><rect x='137' y='32' width='137' height='38' rx='7' fill='#20312a'/><rect x='347' y='32' width='137' height='38' rx='7' fill='#9f4939'/><rect x='137' y='199' width='137' height='38' rx='7' fill='#20312a'/><rect x='557' y='199' width='153' height='38' rx='7' fill='#8e6935'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='149' y='56'>10:00 · r7</text><text x='359' y='56'>10:02 · r8</text><text x='149' y='223'>cached r7</text><text x='569' y='223'>10:04 reads r7</text></g><g fill='#514d44' font-family='sans-serif' font-size='14'><text x='343' y='115'>approval revoked</text><text x='513' y='155'>HTTP max-age not expired</text></g></svg><figcaption>Original explanatory illustration: the timelines promise different things. Cache reusability does not imply the source has not changed; source-side version or authority revalidation is needed before commit. Scroll horizontally on mobile.</figcaption></figure>
+      <h3>1. Split a read into four times</h3><p>Source event time says when approval became effective in business terms. Source commit time says when r7 or r8 was accepted by the source. Response generation or validation time says when the service produced or revalidated that representation. Client observedAt says only when the agent received bytes. An asynchronous index adds ingest time. Clocks across systems may differ; client observedAt cannot substitute for source commit order. Use a source-issued monotonic revision or sequence number to order changes to the same resource.</p>
+      <h3>2. Attach a decidable observation contract</h3><p>Record sourceResourceId, scope, sourceRevision or ETag, query, coverage, sourceCommittedAt, responseValidatedAt, clientObservedAt, Cache-Control and Age, business validFrom/validUntil if source supplied them, errors, and a raw reference. Do not present an agent-invented “valid until 10:10” as a source guarantee. If the source returns only boolean allowed with no revision or revocation semantics, the claim is “one read returned allowed,” not “allowed until checkout.” Cache and tool wrappers must expose whether a cache hit occurred.</p>
+      <h3>3. Separate cache reusability from business validity</h3><p>RFC 9111 max-age bounds how long a cache may consider the response fresh and potentially reuse it without source contact. Cached r7 may be fresh by HTTP rules even after the source has revoked it as r8. A conditional GET with If-None-Match can ask the source whether that representation changed, provided the request reaches the authoritative service and the representation covers the approval state. A 304 validates one representation; it does not cover a separate policy resource that also affects authority. Strongly time-sensitive authorization data can be made uncacheable or subject to mandatory revalidation, but those are source/cache contracts, not prompt fixes.</p>
+      <h3>4. A stream watermark reports progress, not now</h3><p>A price event assigned eventTime=09:59 enters processing only at 10:03. At 10:04 the agent sees watermark=10:00. Under that stream's lateness policy, the most it may mean is that the system expects events before 10:00 to be mostly complete. It says nothing about a new change at 10:04, and it may not promise that no later 09:59 event can arrive. If windows accept late data, retract earlier results, or send side outputs, the agent must preserve the possibility of revision. If a materialized view exposes a source revision, use that commit revision rather than treating watermark as a substitute.</p>
+      <h3>5. Bound the consumer's claim</h3><p>A read-only summary may say “as of source revision r7, the record allowed sending,” while naming potential subsequent change. An irreversible send requires authoritative revalidation of current approval. Without a shared cross-service version, do not claim a global atomic snapshot; choose source-level guarantees required by the next action. When a response lacks time or version, mark unknown_freshness and reread the source or stop before commit. The model consumes qualified facts; it must not compress “cached r7” into “verified now.”</p>
+      <pre><code>obs = read_tool_with_provenance(resource, scope)
+if obs.from_cache: record(cache_age, validator, max_age)
+if obs.source_revision_unknown: mark(UNKNOWN_FRESHNESS)
+if action_is_read_only: report_as_of(obs.source_revision)
+if action_is_irreversible: require_source_side_revalidation()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: freshness is not one timestamp</h2></header>
+        <div class="section-copy"><p>At the HTTP layer write <code>HTTPFresh(o,t) ⇔ currentAge(o,t) &lt; freshnessLifetime(o)</code>. Here o is a cached representation and t is the decision time. currentAge estimates its age under RFC rules using response timing and Age; freshnessLifetime commonly comes from source Cache-Control directives. The boolean answers whether a cache may reuse o under the protocol, not whether the business state at the source is unchanged. Approval can be revoked within the lifetime while HTTPFresh remains true.</p>
+      <p>An action a at time t needs a different claim: <code>Usable(o,a,t) = ScopeMatch(o,a) ∧ SourceValid(o,t) ∧ VersionSufficient(o,a)</code>. ScopeMatch checks customer and purpose. SourceValid needs a source-issued validity interval or lease, or a fresh authoritative check. VersionSufficient checks the minimum source revision required by the action. If the source permits immediate revocation and offers no lease, an old read cannot establish SourceValid(o,t); this term is unknown rather than automatically true because the client “just read it.” This equation abstracts an engineering gate; the source contract supplies the exact semantics.</p>
+      <p>The check-to-use interval is <code>δ=t_commit−t_read</code>, where t_read is when the source confirmed a revision and t_commit is when the action commits. However small δ is, a revocation allowed inside it breaks the inference from read-time validity to commit-time validity. Measuring δ across different local clocks also requires accounting for skew. A source-side conditional commit or explicit lease supplies a strong guarantee; merely shrinking TTL to one second does not. Part 2 develops the commit protocol.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Tool interface:</strong> boolean allowed, HTTP 200, and client observedAt are insufficient for a side-effect gate. A tool should expose source resource ID, revision, authorization scope, cache hit and validation method. An asynchronous result identifies event time, ingest time, watermark, and lateness policy. When upstream lacks those fields, the runtime must not invent them in a prompt.</p>
+      <p><strong>Context and memory:</strong> a working packet or durable memory storing “approval as of r7” also needs the source-version dependency and invalidation condition. When authority becomes r8 or report version changes, conclusions derived from r7 must expire or be recomputed. Appending a newer sentence and hoping the model guesses which is authoritative is not a consistency protocol.</p>
+      <p><strong>Reliability and cost:</strong> always going to source may reduce some stale-read risk but adds latency, load, and throttling. Trustworthy source leases or conditional reads can avoid unnecessary repeated requests. High-risk external sends need stronger guarantees; read-only exploration may accept an as-of result. Put freshness level in the action contract so cost can follow task loss.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Misused cache rules:</strong> HTTP fresh means reusability. stale-while-revalidate can explicitly serve an old response while validating in the background. Treating either as live authority creates silent overreach. Configure caching by resource risk and record the actual cache path in the tool envelope.</p>
+      <p><strong>Clocks and provenance:</strong> an upstream device may assign event time and client clocks may skew. Comparing “10:02 is newer than 10:01” across services does not necessarily prove a causal order. Prefer same-source revisions and source contracts. Claim a strong cross-source snapshot only with shared transaction or causal evidence.</p>
+      <p><strong>Overread watermarks:</strong> they help describe how far event-time processing has probably progressed for a window, not whether the world changed now. Streams differ in lateness thresholds, side outputs, and retraction behavior. A watermark used as an authorization version can miss revocation.</p>
+      <p><strong>Imaginary lease:</strong> business validUntil does not automatically promise no revocation before expiry. If emergency revocation is allowed, an old read's “valid until” cannot alone authorize commit unless the execution point rejects old versions. Distinguish planned expiration from an enforceable lease.</p>
+      <p><strong>Over-refreshing:</strong> rereading source at every generated token is costly and may expose inconsistent intermediate states. Validate at executable action boundaries, keep versioned context, and invalidate conclusions targeted by relevant changes. Part 2 develops the protocol.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>“Just called the tool” says when bytes arrived at the client. Check source revision, scope, cache path, and business-validity contract.</li><li>HTTP freshness permits response reuse, not proof the source is unchanged. An ETag validates one representation, not multi-resource authority.</li><li>A watermark is event-time processing progress, not a current-world snapshot; lateness and retraction policies bound its meaning.</li><li>Without a source lease or conditional commit, valid at read time does not imply valid at commit. Irreversible actions need source-side revalidation.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://datatracker.ietf.org/doc/html/rfc9111'>IETF RFC 9111, HTTP Caching</a> — specification for cache age, freshness, and reuse; it does not define business authorization validity.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9110'>IETF RFC 9110, HTTP Semantics</a> — specification for entity tags and conditional-request semantics for representations.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc5861'>IETF RFC 5861, HTTP Cache-Control Extensions for Stale Content</a> — specification for stale-while-revalidate and related extensions.</li><li><a href='https://research.google/pubs/the-dataflow-model-a-practical-approach-to-balancing-correctness-latency-and-cost-in-massive-scale-unbounded-out-of-order-data-processing/'>Akidau et al., The Dataflow Model</a> — author paper on event time, processing time, and watermarks; late-event policy depends on a concrete stream implementation.</li><li><a href='https://www.microsoft.com/en-us/research/publication/time-clocks-ordering-events-distributed-system/'>Lamport, Time, Clocks, and the Ordering of Events in a Distributed System</a> — original work on limits of distributed partial order.</li><li><a href='https://research.google/pubs/spanner-googles-globally-distributed-database/'>Corbett et al., Spanner: Google’s Globally-Distributed Database</a> — author paper showing strong time-consistency semantics require dedicated clock and transaction mechanisms; it does not imply ordinary tool APIs offer them.</li></ul><p>Links and titles checked on 2026-11-30. The observation contract and agent action gate are editorial engineering synthesis. No current product's caching, watermark, or authority implementation is asserted.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Completed, open, and next</h2></header>
+        <div class="section-copy"><p><strong>Completed today:</strong> four times around one tool observation across source, cache, and stream; HTTP freshness differs from business validity; ETags validate particular representations; watermarks do not prove “now”; and read-time validity without a source lease does not establish commit-time validity. Observations need source revision, scope, cache path, validity, and lateness policy. The model may make only a bounded as-of claim.</p><p><strong>Still open:</strong> at a real write, how can the read revision be atomically connected to commit? How should a conditional-write conflict retry safely, how do approval revocation and async callbacks invalidate compiled context, and how should check-to-use races be tested?</p><p><strong>Next starting point:</strong> Agent Observation Freshness Internals 2/2 starts from the r7/r8 revocation case and versioned observation contract. It develops source-side conditional commit, revalidation, invalidation propagation, retry, and injected race tests without repeating HTTP-cache definitions or multi-tool joins.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-11-29.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">模型不确定时，Agent 该查证、升级，还是停下？</strong><strong data-nav-language="en" hidden>When the Model Is Uncertain, Should the Agent Check, Escalate, or Stop?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
