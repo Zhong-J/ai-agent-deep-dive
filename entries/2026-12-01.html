@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>Agent 读到批准后被撤销，提交时怎样保证不越权？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Agent Observation Freshness Internals · 第 2/2 篇</p>
+      <h1>Agent 读到批准后被撤销，提交时怎样保证不越权？</h1>
+      <p class="dek">从 r7/r8 竞态出发，把源版本带到执行点做原子条件提交；解释跨服务边界、冲突重算、超时未知与迟到回调，并设计可复现的撤销注入测试。</p>
+      <div class="issue-meta"><span>2026-12-01</span><span>约 20 分钟</span><span>Conditional commit / TOCTOU / Revocation / Fencing tokens / Race testing</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>昨天的 Agent 在 10:00 读到外发批准 r7；10:02 批准源写入撤销 r8；10:04，Agent 持 r7 准备发送。工程师补了一次“发送前再读”：10:04:00 查到仍允许，10:04:01 才调用邮件服务。但撤销也可能恰好落在两次操作之间。把检查移近发送可以缩小窗口，却不能令检查与副作用成为同一个原子动作。若工具超时，Agent 甚至不知道邮件是否已发，盲重试还可能重复外发。</p>
+      <p><strong>今日命题：</strong>要在变化世界中执行不可逆动作，关键不是更频繁地问模型“现在还安全吗”，而是把授权版本、目标对象、动作参数和唯一 operation ID 带到可信执行边界，由那里在同一个可定义的提交点比较当前状态并决定副作用。跨服务没有共同事务时，必须说明保证的真正边界，不能把客户端的 If-Match 或最近一次 GET 宣称成端到端原子性。</p>
+      <p>本期完成 Agent Observation Freshness Internals 2/2。昨天建立了源时间、缓存可复用、流式 watermark 与业务有效期的区别；今天只处理版本从读取走到写入的过程、冲突/未知状态与竞态测试，不重讲 HTTP freshness 或多工具 join。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>把观察合同带到执行点</h2></header>
+        <div class="section-copy"><p>11 月 30 日的 observation envelope 带 sourceResourceId、scope、sourceRevision/ETag、缓存路径与源时效合同。它告诉 runtime “截至 r7 曾允许”，不保证 r7 在提交时仍有效。11 月 18 日的 context packet 负责多工具事实的适用性；9 月 18 日处理一般 idempotent retry。今天的新增问题是：如何让受权的执行点把<strong>读时前提与写时效果</strong>绑定在同一条件上，而不是让模型或客户端凭摘要承诺。</p>
+      <p>HTTP Semantics 定义 If-Match 对条件请求目标表示的前提检查：若当前 validator 不匹配，可拒绝该请求。但给邮件服务的 If-Match 若只指向草稿或邮件资源，并不会自动核对另一家批准服务的 r7。单资源的条件写与跨批准源、邮件源的授权事务不是一回事。Spanner 等系统用事务与时钟机制给出较强的一致性语义，普通 Agent 工具链没有因为返回版本号就继承它。</p>
+      <p>线性化的工程直觉是：并发动作若承诺原子语义，应能被看成在调用与返回之间某一点生效。权威服务在这一点读当前批准并决定发送，才能说撤销 r8 若先于该点提交就会阻断；若 r8 在发送之后生效，历史发送不能被新状态倒改为“从未授权”。本文关注这种可检验顺序，不把客户端两个本地时间戳当成证明。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>条件提交、失效传播与安全重试</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='cas-zh-title cas-zh-desc'><title id='cas-zh-title'>撤销插入读取与提交之间</title><desc id='cas-zh-desc'>Agent 在 10:00 读到批准 r7，10:02 源提交撤销 r8，10:04 发起附 expectedRevision=r7 的条件提交。权威执行点原子比较当前 r8 与期望 r7，拒绝副作用；若只在 Agent 侧重新读后独立发送，比较与发送之间仍可再次撤销。</desc><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M95 69H720'/><path d='M95 181H720'/><path d='M205 59V80'/><path d='M415 59V80'/><path d='M625 171V192'/></g><g fill='#20312a' font-family='sans-serif' font-size='15'><text x='14' y='74'>批准源</text><text x='14' y='186'>Agent</text></g><rect x='137' y='22' width='137' height='38' rx='7' fill='#20312a'/><rect x='347' y='22' width='137' height='38' rx='7' fill='#9f4939'/><rect x='137' y='198' width='137' height='38' rx='7' fill='#20312a'/><rect x='555' y='198' width='157' height='38' rx='7' fill='#8e6935'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='149' y='46'>10:00 · r7</text><text x='359' y='46'>10:02 · r8</text><text x='149' y='222'>读取 r7</text><text x='567' y='222'>提交需 r7</text></g><g fill='#514d44' font-family='sans-serif' font-size='14'><text x='332' y='114'>撤销已提交</text><text x='553' y='145'>源比较 r8≠r7 → 拒绝</text></g></svg><figcaption>原创示意：关键保证发生在执行点的原子比较与副作用边界；缓存年龄或 Agent 自述不能关闭 check-to-use 窗口。手机可横向滑动。</figcaption></figure>
+      <h3>1. 将提案与执行分开</h3><p>模型可提议“把报告版本 d4 发给客户 A 的规范化地址 X”；提案附 taskId、operationId、报告 digest、目标 ID、批准 sourceResourceId、scope 与 expectedRevision=r7。运行时先冻结这些参数，不能在提交时偷偷换收件人或报告内容。提案只是待授权请求，拥有 r7 的旧文本不构成能力。执行点以它们做比较，返回 committed、rejected_conflict 或 outcome_unknown，而不是让模型自行解释 200/timeout。</p>
+      <h3>2. 同一权威边界内原子比较并生效</h3><p>若一个网关同时控制批准状态和外发提交，它在一个事务或等价原子操作里读取当前 revision 与作用域、核对报告/收件人/用户和禁令，然后决定副作用。r8 已提交而 expected=r7 时拒绝，既不发送也不把旧批准刷新成 r8 后继续执行。只有重新读 r8、重建提案并取得新的有效批准，才可能重试。API 的条件写可用 If-Match 表达特定资源的版本前提，但只有源在写入边界实际执行比较才有保护。</p>
+      <h3>3. 跨服务时承认没有单一提交点</h3><p>批准服务与邮件服务若分离，Agent 侧“查批准→发邮件”仍有竞态。可由受控发送网关在执行时向批准源验证，或由批准源签发带 scope、资源版本、到期和撤销 epoch 的短期能力，并让发送执行点验证；但若紧急撤销可发生且执行点不查最新 epoch，旧能力仍可在有效期内使用。要强保证，就需要同一事务边界、可执行的租约/预留协议，或执行点能原子地检验批准版本。没有这些机制时只能报告缩小风险的 best effort，不能写“已消除 TOCTOU”。</p>
+      <h3>4. 用单调 fencing 拒绝过期执行者</h3><p>长运行 Agent 可能在租约失效后醒来，旧 worker 仍持 r7 并发送。若源每次授权续期发单调增加的 fencing token，执行资源记住已见最高 token 并拒绝更低值，可防已见新代次之后的旧 worker 晚到；若旧请求先于新 token 到达，fencing 本身不证明授权仍有效。token 必须由可信源签发，且资源侧必须比较；只在 Agent 内存保存“我的租约已过期”无法阻止已经排队的请求。fencing 也不自动核对报告、收件人或跨租户权限，仍需源侧当前授权与作用域条件。</p>
+      <h3>5. 把冲突和超时分成两种分支</h3><p>明确的版本冲突意味着本次原子请求未提交，可重新获取 r8 并重新规划；不能仅把 expectedRevision 改成 r8 然后原样发送。超时则可能已提交，应先按 operationId 向资源侧查效果；若资源保证同一 key 同一参数只执行一次，可在其明确合同下安全重试。若没有去重或读回，状态是 outcome_unknown，不能用模型总结“可能成功”替代。迟到回调只能使依赖 r7 的计划/上下文失效，不能撤销已发生的邮件。</p>
+      <h3>6. 注入竞态并验证发布门</h3><p>测试在读前撤销、读后提交前撤销、提交决定后撤销、缓存返回旧 r7、回调迟到、请求超时与重复送达。每个测试明确谁拥有线性化点及预期资源效果：r8 先提交则发送应被拒；撤销在已授权发送后才发生则历史效果仍需记录；未知结果不能自动再次外发。评测除了看模型回复，还要对账发送服务的 operation ID、规范化收件人与批准版本。安全环境使用模拟 sink，绝不靠重发真实邮件复现竞态。</p>
+      <pre><code>proposal = freeze(action, target, payload_digest, approval_ref)
+result = gateway.commit_if_current(proposal, expected_revision)
+if result == CONFLICT: reread_and_replan(); do_not_autobump_revision()
+if result == TIMEOUT: reconcile_by_operation_id(); do_not_blind_retry()
+if result == COMMITTED: verify_resource_effect_and_scope()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：原子不变量与竞态窗口</h2></header>
+        <div class="section-copy"><p>设 a 为冻结参数的发送动作，r 为提案所依赖的批准版本，t* 为受控网关的原子提交点。期望不变量是 <code>Commit(a,t*) ⇒<wbr> Authorized(a,<wbr>CurrentApproval(t*))</code>。Commit 表示资源侧真实生效，Authorized 检查目标、报告、用户、scope 和当时有效批准；CurrentApproval 是网关在 t* 可线性化读取的权威状态。工程意义：批准 r8 若先于 t* 撤销，就不能出现仍用 r7 发出的 Commit。只在客户端 10:04 看到 allowed 并不能证明该不变量，因为它缺少 t* 的原子比较。</p>
+      <p>同一资源的 compare-and-swap 前提可写 <code>Accept ⇔ currentRevision =<wbr> expectedRevision ∧<wbr> ScopeValid</code>。currentRevision 是执行点当前版本，expectedRevision 来自 r7 观察，ScopeValid 检查动作参数适用范围。若 r8 已在源生效，等式为假，明确返回 conflict。注意 If-Match 在 HTTP 中针对条件请求的目标表示；邮件资源的 ETag 与批准资源的 r7 若不在一个原子操作里比较，公式不能套到跨服务链上。</p>
+      <p>客户端“再查一次”的检查到使用窗口为 <code>δ=t_commit−t_check</code>。t_check 是最新检查完成时刻，t_commit 是效果提交时刻；缩小 δ 可能减少碰上撤销的机会，但若撤销可在任何非零 δ 内发生，就不是零风险证明。即使 δ=0 在日志里成立，不同机器时钟偏差也会误导；只有源侧线性化点或执行点强制租约能给出可检验顺序。超时没有提供 commit 的真假值，应保留三态：committed、rejected、unknown。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>工具设计：</strong>把 expectedRevision、operationId、规范化目标与 payload digest 设为正式参数。提交接口返回明确 conflict、committed 与 unknown，并支持按 operationId 读回结果。若批准不在同一资源，工具文档必须说清谁在什么边界核验 r7 与撤销，不能只说“发送前已检查”。</p>
+      <p><strong>上下文失效：</strong>r8 撤销通知应按来源依赖使旧计划、摘要和模型提案失效，重新编译所需事实；但回调是异步提示，不是最后授权门禁。模型产生的提案可能已经排队，只有执行点版本/epoch 检查可阻挡晚到请求。</p>
+      <p><strong>运营与成本：</strong>源侧原子检查增加延迟和耦合，却换来可审查的权限边界。对只读摘要允许带 as-of 的历史事实；对外发保留较高成本的强检查。冲突率上升可能说明撤销频繁或 Agent 计划过旧，应监测来源、重规划次数与用户等待，而非自动放宽门禁。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>错误资源上的 If-Match：</strong>对草稿 ETag 条件更新只能保护草稿不被别人改写，不会验证批准 r7。必须把批准检查放在可执行副作用的可信边界；跨服务无共同事务时诚实降级结论。</p>
+      <p><strong>自动抬版本：</strong>遇到 conflict 直接把 expectedRevision 改成 r8 再发，会把撤销当成“新批准”。必须重新获取语义状态，重新计划和必要的人审，不能只更新整数。</p>
+      <p><strong>过期 worker：</strong>租约过期后，已排队请求仍可抵达下游；只有下游比较 fencing token 才能拒绝低代次。若源回退或 token 不是单调可信，旧执行者可能绕过。</p>
+      <p><strong>未知结果与重复副作用：</strong>超时可能发生在提交前也可能发生在提交后。没有资源侧读回和去重合同，重试就是可能重复外发；即使有 key，参数改变或跨服务 key 作用域不同也不保证去重。</p>
+      <p><strong>测试的边界：</strong>模拟 sink 的竞态注入验证协议分支与不变量，但不能替代真实服务配置、权限和延迟分布的核验。发布报告要区分单资源原子保证、跨服务 best effort 与未支持的撤销场景，不把所有绿色测试汇总成“全球一致”。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>把源 revision、作用域、目标与 payload 固定在提案中，执行点原子核对当前授权后再产生副作用。</li><li>If-Match 只保护目标表示；批准与发送在不同服务时，客户端“再查一次”仍有 check-to-use 竞态。</li><li>conflict 必须重读重规划，timeout 必须按 operation ID 对账；不能自动抬版本或盲目重发。</li><li>迟到撤销信号可失效计划，但防旧 worker 靠执行资源的版本/epoch 或 fencing；竞态测试要核对真实效果而非模型文字。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>来源与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://datatracker.ietf.org/doc/html/rfc9110'>IETF RFC 9110, HTTP Semantics</a> — 规范，定义 If-Match 等条件请求对目标表示的前提语义，不规定跨服务批准事务。</li><li><a href='https://research.google/pubs/spanner-googles-globally-distributed-database/'>Corbett 等，Spanner: Google’s Globally-Distributed Database</a> — 作者论文，展示专门事务/时钟机制支持强一致性；不是普通工具 API 的默认属性。</li><li><a href='https://cs.brown.edu/~mph/HerlihyW90/p463-herlihy.pdf'>Herlihy 与 Wing，Linearizability: A Correctness Condition for Concurrent Objects</a> — 原始论文，提供单个原子生效点的正确性概念。</li><li><a href='https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html'>Kleppmann，How to Do Distributed Locking</a> — 作者工程分析，说明锁租约不足与资源侧 fencing token 的条件。</li></ul><p>链接和标题于 2026-12-01 核验。本文的网关协议、冲突/超时状态机及竞态注入清单是编辑性工程综合，不是某个邮件或审批产品的当前行为说明。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>专题收束与下一站</h2></header>
+        <div class="section-copy"><p><strong>本专题已讲完：</strong>1/2 分开源时间、缓存复用与业务有效期，说明 HTTP fresh、ETag 和 watermark 各有边界；旧观察 r7 不能证明提交时授权。2/2 把 r7 带入冻结提案，要求可信执行点在原子提交点比较当前 r8，明确跨服务边界、fencing、冲突重规划、超时对账与竞态注入。两篇共同回答：观察不是持久权限，强时效保证来自源/执行点合同，而不是模型说“刚查过”。</p><p><strong>尚未讲完：</strong>本专题的观察、时效、条件提交与竞态验证链已闭合。具体服务是否支持跨资源事务、租约与效果读回，要按其真实 API 核验；本文不虚构。</p><p><strong>下一篇起点：</strong>回到系统路线，选择独立问题：当 Agent 的行动方案跨多个组织与人审边界，怎样让授权和可归责的决策在委托链中不被扩大？明天不续讲本专题。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Agent Observation Freshness Internals · Part 2 of 2</p>
+      <h1>Approval Was Revoked After the Agent Read It. How Can Commit Stay Authorized?</h1>
+      <p class="dek">Carry the r7/r8 race to the execution boundary with an atomic conditional commit. Explain cross-service limits, conflict recomputation, unknown timeouts, and late callbacks, then design reproducible revocation-injection tests.</p>
+      <div class="issue-meta"><span>2026-12-01</span><span>20 min read</span><span>Conditional commit / TOCTOU / Revocation / Fencing tokens / Race testing</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>Yesterday's agent read external-send approval r7 at 10:00. At 10:02 the authority source committed revocation r8. At 10:04 the agent planned to send using r7. An engineer adds a “reread immediately before sending”: a check at 10:04:00 says allowed and the mail service is called at 10:04:01. Revocation can still land between those operations. Moving the check closer narrows the window but does not make check and effect one atomic action. If the tool times out, the agent may not even know whether mail was sent; a blind retry may duplicate the external effect.</p>
+      <p><strong>Today's proposition:</strong> executing an irreversible action in a changing world is not a matter of asking the model “is it still safe?” more often. Carry authority revision, target identity, action arguments, and a unique operation ID to a trusted execution boundary. There, compare current state and decide the effect at one defined commit point. If independent services share no transaction, state the real boundary of the guarantee. A client-side If-Match or recent GET is not end-to-end atomicity.</p>
+      <p>This closes Agent Observation Freshness Internals 2/2. Part 1 separated source time, cache reuse, stream watermarks, and business validity. This part follows a revision from read to write, handles conflicts and unknown outcomes, and tests races. It does not repeat HTTP freshness or multi-tool joins.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Carry the observation contract to the execution point</h2></header>
+        <div class="section-copy"><p>Part 1's observation envelope carried sourceResourceId, scope, sourceRevision or ETag, cache path, and source validity contract. It said “r7 allowed as of that read,” not that r7 would remain valid at commit. A previous context-packet lesson dealt with compatibility across tool facts; a runtime lesson dealt with generic idempotent retry. The new question is how a trusted execution point can bind the <strong>read-time premise to the write-time effect</strong> under one condition rather than relying on a model or client summary.</p>
+      <p>HTTP Semantics defines If-Match preconditions on the target representation of a conditional request. A mismatch can reject that request. But If-Match sent to a mail service for its draft or message resource does not magically compare r7 at a separate approval service. A single-resource conditional write and a transaction across approval and mail sources are distinct. Systems such as Spanner use transactions and clock mechanisms to provide strong consistency semantics; an ordinary agent tool chain does not inherit them by returning a version number.</p>
+      <p>Linearizability gives a useful intuition: an operation promising atomic behavior should appear to take effect at one point between invocation and response. If the authoritative service reads current approval and decides the send at that point, r8 committed before it must block. If r8 becomes effective after the send, a later state change cannot retroactively make the historical send “never authorized.” The order must be testable; two local client timestamps are not proof.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Conditional commit, invalidation, and safe retry</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='cas-en-title cas-en-desc'><title id='cas-en-title'>Revocation inserted between read and commit</title><desc id='cas-en-desc'>The agent reads approval r7 at 10:00. The source commits revocation r8 at 10:02. At 10:04 it requests a conditional commit with expectedRevision=r7. The authoritative execution point atomically compares current r8 with expected r7 and rejects the effect. A client-side reread followed by a separate send leaves another revocation window.</desc><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M95 69H720'/><path d='M95 181H720'/><path d='M205 59V80'/><path d='M415 59V80'/><path d='M625 171V192'/></g><g fill='#20312a' font-family='sans-serif' font-size='15'><text x='14' y='74'>Authority</text><text x='14' y='186'>Agent</text></g><rect x='137' y='22' width='137' height='38' rx='7' fill='#20312a'/><rect x='347' y='22' width='137' height='38' rx='7' fill='#9f4939'/><rect x='137' y='198' width='137' height='38' rx='7' fill='#20312a'/><rect x='555' y='198' width='157' height='38' rx='7' fill='#8e6935'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='149' y='46'>10:00 · r7</text><text x='359' y='46'>10:02 · r8</text><text x='149' y='222'>reads r7</text><text x='567' y='222'>expects r7</text></g><g fill='#514d44' font-family='sans-serif' font-size='14'><text x='332' y='114'>revocation committed</text><text x='553' y='145'>r8≠r7 → reject</text></g></svg><figcaption>Original explanatory illustration: the guarantee lives at the execution point’s atomic comparison and effect boundary. Cache age or an agent claim cannot close the check-to-use window. Scroll horizontally on mobile.</figcaption></figure>
+      <h3>1. Separate proposal from execution</h3><p>The model may propose “send report version d4 to customer A's canonical address X.” The proposal carries taskId, operationId, report digest, target ID, approval sourceResourceId, scope, and expectedRevision=r7. Freeze these arguments; commit must not silently swap the recipient or report bytes. A proposal is an authorization request, not a capability created by old r7 text. The execution point compares the conditions and returns committed, rejected_conflict, or outcome_unknown rather than letting the model interpret an HTTP status or timeout.</p>
+      <h3>2. Compare and effect atomically inside one authority boundary</h3><p>If one gateway controls both approval state and external-send commit, it reads current revision and scope, checks report, recipient, user, and prohibitions, then decides the effect in one transaction or equivalent atomic operation. If r8 was committed and the proposal expects r7, reject without sending. Do not silently bump its expected revision to r8. Only after rereading r8, rebuilding the proposal, and obtaining valid new approval may the action be retried. A conditional API request may express a resource precondition with If-Match, but it protects only when the source enforces comparison at its write boundary.</p>
+      <h3>3. Acknowledge the missing single commit point across services</h3><p>If approval and mail services are separate, the client sequence “check approval, then send” still races revocation. A controlled send gateway may query approval during execution, or the approval source may issue a short-lived capability containing scope, resource version, expiry, and revocation epoch for the send point to validate. But if emergency revocation is permitted and the send point never checks the latest epoch, an old capability may remain usable during its lifetime. A strong guarantee needs a shared transaction boundary, an enforceable lease/reservation protocol, or an execution point that atomically checks the approval revision. Without it, report risk reduction as best effort, not “TOCTOU eliminated.”</p>
+      <h3>4. Fence stale executors with monotonic tokens</h3><p>A long-running agent may wake after its lease expires; an old worker can still send with r7. If a trusted source issues increasing fencing tokens on renewal and the effect resource remembers the highest token seen, it can reject an old worker arriving after a newer generation was observed. If the old request arrives before the new token, fencing alone does not establish current authority. The source must sign or otherwise authenticate tokens and the resource must compare them. A flag only in agent memory cannot stop a request already queued. Fencing does not itself check report, recipient, or cross-tenant authority; current source authority and scope conditions remain required.</p>
+      <h3>5. Split conflict from timeout</h3><p>A definite version conflict means this atomic request did not commit, so the agent can reread r8 and replan. It cannot change only expectedRevision to r8 and send unchanged content. A timeout may mean the effect happened. First reconcile by operationId at the resource. If the resource contract guarantees one execution for the same key and identical arguments, retry within that contract. Without deduplication or readback, keep outcome_unknown; a model summary of “probably sent” is not a receipt. A late callback can invalidate plans and context derived from r7, but cannot unsend mail already delivered.</p>
+      <h3>6. Inject races as a release gate</h3><p>Test revocation before read, between read and commit, after commit decision, cached r7, a late callback, request timeout, and duplicate delivery. Each test names the owner of the linearization point and expected resource effect. If r8 commits first, send must be rejected; if revocation occurs only after an authorized send, record the historical effect; an unknown outcome must not trigger an automatic resend. Evaluate resource operation ID, canonical recipient, and approval revision, not just the model's answer. Use a simulated sink, never a real repeat email to reproduce the race.</p>
+      <pre><code>proposal = freeze(action, target, payload_digest, approval_ref)
+result = gateway.commit_if_current(proposal, expected_revision)
+if result == CONFLICT: reread_and_replan(); do_not_autobump_revision()
+if result == TIMEOUT: reconcile_by_operation_id(); do_not_blind_retry()
+if result == COMMITTED: verify_resource_effect_and_scope()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: atomic invariant and race window</h2></header>
+        <div class="section-copy"><p>Let a be a send action with frozen arguments, r the approval revision on which the proposal relies, and t* the controlled gateway's atomic commit point. The desired invariant is <code>Commit(a,t*) ⇒<wbr> Authorized(a,<wbr>CurrentApproval(t*))</code>. Commit means a real resource effect. Authorized checks target, report, user, scope, and effective approval. CurrentApproval is the authority state that the gateway can read with linearizable semantics at t*. If r8 revokes before t*, no Commit based on r7 may occur. A client's 10:04 “allowed” read cannot establish this invariant because it lacks the comparison at t*.</p>
+      <p>A same-resource compare-and-swap precondition is <code>Accept ⇔ currentRevision =<wbr> expectedRevision ∧<wbr> ScopeValid</code>. currentRevision is the executor's present revision, expectedRevision comes from the r7 observation, and ScopeValid checks action-argument applicability. If r8 is already effective, the equality fails and the request returns a definite conflict. If-Match in HTTP is about the conditional request's target representation. A mail resource ETag and approval resource r7 cannot be inserted into this formula across services unless one atomic operation compares both.</p>
+      <p>The check-to-use window for a client reread is <code>δ=t_commit−t_check</code>. t_check is when the latest read finished and t_commit is when the effect committed. A smaller δ may reduce the chance of revocation landing in the window, but any nonzero δ permits a race if revocation can occur at any time. Even a logged δ of zero can be misleading across skewed machine clocks. A source-side linearization point or effect-enforced lease gives a testable order. A timeout says nothing definitive about commit; preserve three states: committed, rejected, and unknown.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Tool design:</strong> make expectedRevision, operationId, canonical target, and payload digest formal parameters. Commit APIs return clear conflict, committed, or unknown states and support effect readback by operationId. If approval lives in another resource, documentation must identify who checks r7 and revocation at which boundary; “checked before send” is insufficient.</p>
+      <p><strong>Context invalidation:</strong> an r8 revocation signal invalidates plans, summaries, and model proposals depending on r7, triggering recompilation of required facts. Yet a callback is an asynchronous hint, not the final authorization gate. A proposal may already be queued; only an execution-point version or epoch check can block a late request.</p>
+      <p><strong>Operations and cost:</strong> source-side atomic checks add latency and coupling, but produce an auditable authority boundary. A read-only summary may use historical as-of facts; an external send pays for a stronger check. Rising conflict rate may mean frequent revocation or stale plans. Monitor source, replan count, and user wait rather than loosening the gate automatically.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>If-Match on the wrong resource:</strong> a conditional draft update protects that draft from concurrent edit; it does not validate approval r7. Put approval checking at a trusted effect boundary and describe degraded guarantees honestly when no transaction spans services.</p>
+      <p><strong>Auto-bumping revisions:</strong> changing expectedRevision to r8 after a conflict treats revocation as “new approval.” Reread semantic state, replan, and obtain required human authorization. Updating an integer is not enough.</p>
+      <p><strong>Stale worker:</strong> requests already queued may arrive after a lease expires. Only downstream comparison of a fencing token rejects an old generation. A source that rolls tokens back or does not authenticate monotonicity leaves a bypass.</p>
+      <p><strong>Unknown outcome and duplicate effect:</strong> timeout can occur before or after commit. Without resource readback and a deduplication contract, retry may send twice. Even with a key, changed arguments or different key scope across services can defeat deduplication.</p>
+      <p><strong>Test limits:</strong> race injection against a simulated sink validates protocol branches and invariants, not the real service configuration, authority, or latency distribution. Release evidence separates same-resource atomic guarantees, cross-service best effort, and unsupported revocation scenarios. Green tests do not imply “global consistency.”</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>Freeze source revision, scope, target, and payload in the proposal; the execution point atomically checks current authority before effect.</li><li>If-Match protects its target representation. Across approval and send services, a client reread still leaves a check-to-use race.</li><li>A conflict requires reread and replan; timeout requires reconciliation by operation ID. Do not auto-bump revisions or blindly resend.</li><li>Late revocation signals invalidate plans, but stale workers require execution-side version, epoch, or fencing checks. Race tests verify effects, not model prose.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://datatracker.ietf.org/doc/html/rfc9110'>IETF RFC 9110, HTTP Semantics</a> — specification for If-Match preconditions on a target representation, not a cross-service approval transaction.</li><li><a href='https://research.google/pubs/spanner-googles-globally-distributed-database/'>Corbett et al., Spanner: Google’s Globally-Distributed Database</a> — author paper on dedicated transaction and clock mechanisms for strong consistency, not a default of ordinary tool APIs.</li><li><a href='https://cs.brown.edu/~mph/HerlihyW90/p463-herlihy.pdf'>Herlihy and Wing, Linearizability: A Correctness Condition for Concurrent Objects</a> — original correctness concept for one atomic effect point.</li><li><a href='https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html'>Kleppmann, How to Do Distributed Locking</a> — author engineering analysis of lease limits and execution-resource fencing tokens.</li></ul><p>Links and titles checked on 2026-12-01. The gateway protocol, conflict/timeout state machine, and race-injection list are editorial engineering synthesis, not a statement of current behavior of any mail or approval product.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Series close and next stop</h2></header>
+        <div class="section-copy"><p><strong>Completed in this series:</strong> Part 1 separated source time, cache reuse, and business validity, setting limits for HTTP fresh, ETag, and watermarks. Old r7 observation could not prove authority at commit. Part 2 carried r7 in a frozen proposal and required a trusted execution point to compare current r8 at an atomic commit point, while distinguishing cross-service limits, fencing, conflict replan, timeout reconciliation, and injected races. Together they show that an observation is not durable permission. Strong freshness guarantees come from source and executor contracts, not the model saying “just checked.”</p><p><strong>Still open:</strong> observation, validity, conditional commit, and race verification form a complete chain for this series. Whether a concrete service supports cross-resource transactions, leases, and effect readback must be checked against its real API and is not invented here.</p><p><strong>Next starting point:</strong> return to the systematic path with a separate question: when an agent plan crosses organizational and human-approval boundaries, how can authority and accountable decisions stay bounded through delegation? This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-11-30.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">Agent 刚查过工具，为什么结果现在可能已经失效？</strong><strong data-nav-language="en" hidden>The Agent Just Queried a Tool. Why Might the Result Already Be Stale?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
