@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-02",
+  "slug": "cross-organization-agent-delegation-subject-actor-authority-chain",
+  "readingMinutes": 20,
+  "topicId": "cross-organization-agent-delegation-subject-actor-authority-chain",
+  "series": {
+    "id": "agent-delegation-authority-internals",
+    "title": {
+      "zh": "Agent Delegation Authority Internals",
+      "en": "Agent Delegation Authority Internals"
+    },
+    "part": 1,
+    "total": 2,
+    "complete": false
+  },
+  "title": {
+    "zh": "Agent 把任务交给外部 Agent，谁在代表谁行动？",
+    "en": "When an Agent Delegates Externally, Who Is Acting for Whom?"
+  },
+  "dek": {
+    "zh": "从用户、协调 Agent、外部子 Agent、人工批准者与资源所有者出发，拆分 subject、actor、issuer、audience 和 effect；让每跳委托可收窄、可核验，不把一次批准误当跨组织通行证。",
+    "en": "Separate user, coordinator, external subagent, human approver, and resource owner. Track subject, actor, issuer, audience, and effect through each hop so delegation can narrow and be verified without turning one approval into a cross-organization pass."
+  },
+  "tags": [
+    "Agent delegation",
+    "Token exchange",
+    "Actor chain",
+    "Confused deputy",
+    "Cross-organization authority"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>用户 U 让组织 A 的 Agent A 汇总一份审计材料。A 把“整理公开证据”交给组织 B 的 Agent B。B 发现还缺组织 C 的客户文档，便把 A 转给自己的访问令牌拿去调用 C；调用成功，随后 B 把材料发给外部审计人。日志只写“按 U 请求完成”，A 的批准者也曾点击“可以继续”。但 U 的任务意图、A 的批准、B 持有的令牌、C 的资源许可，分别回答不同问题；任何一项都不能自动替其余三项授权。</p>\n      <p><strong>今日命题：</strong>跨组织委托要追踪“谁是原始主体、谁实际行动、谁签发凭据、凭据给哪个受众、允许什么具体效果”。一次委托传递任务来源，不转移资源所有权；人的批准只是其有权范围内的决策记录。若下游只能看到 A 的广域令牌而看不到 B 是实际执行者，就形成 confused deputy 与审计断链的条件。</p>\n      <p>11 月 7 日讲过按证据边界给子 Agent 分派任务，11 月 10 日讲过单次权限升级和 effect-bound 人工批准，11 月 20 日讲过数据跨域流向。本期聚焦它们之间仍未展开的<strong>多跳身份语义</strong>：授权如何在每跳变窄，资源所有者怎样独立判断，而不是重画一次审批流程。</p>",
+        "en": "<p>User U asks Agent A in organization A to assemble an audit package. A delegates “organize public evidence” to Agent B in organization B. B discovers it wants a customer document owned by organization C, forwards the access token A gave it to C, and the call succeeds. B then sends the package to an external auditor. The log says only “completed at U's request,” and A's approver clicked “continue.” Yet U's task intent, A's approval, B's token possession, and C's resource permission answer different questions. None automatically authorizes the other three.</p>\n      <p><strong>Today's proposition:</strong> cross-organization delegation must preserve who the original subject is, who actually acts, who issued a credential, which audience may accept it, and which concrete effect it permits. A delegation conveys task origin, not ownership of a resource. A human approval is a decision only within that approver's authority. If downstream sees A's broad token but cannot see B as the actor, the system is exposed to confused-deputy behavior and a broken audit chain.</p>\n      <p>Earlier issues covered evidence-based subagent assignments, a single effect-bound permission escalation, and cross-domain data flow. This part concentrates on the still-missing multi-hop identity semantics: how authority narrows at each hop and how the resource owner judges independently. It does not redraw the one-hop approval workflow.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "把熟悉的 Agent 分派变成主体链",
+        "en": "Turn familiar agent delegation into a principal chain"
+      },
+      "html": {
+        "zh": "<p>Agent loop 中“调用子 Agent”看似只是一个 tool call；安全上却跨过两个控制平面。任务平面传 goals、资料引用与截止时间，授权平面传 principal、scope、audience、有效期和可执行效果。子 Agent 能读到指令不代表它可用父 Agent 的完整凭据。若 A 直接把自己的 bearer token 放进 B 的 prompt，B 或被注入的资料都可能接触到不相关权限，且 C 只看到 A，无法区分 U 的意图与 B 的选择。</p>\n      <p>OAuth 2.0 Token Exchange 规范区分主体与实际 actor，可把已有凭据交换成面向目标服务的新凭据，并表达委托与模拟用户的不同语义。它提供协议字段，不自动规定 Agent 的业务政策。Rich Authorization Requests 可表达比单个 scope 字符串更细的授权细节；Macaroons 论文提出可附加 caveat 的受限能力。Zanzibar 展示资源所有者政策能在大规模关系图上做一致检查。本文借这些一手材料组织边界，不声称任何标准会自动阻止模型越权。</p>\n      <p>最重要的区分是：<strong>subject</strong> 是请求所代表的主体，<strong>actor</strong> 是当前执行的服务或 Agent，<strong>issuer</strong> 是可信签发者，<strong>audience</strong> 是令牌预期接收方。组织 A 的批准者 H 可能允许 A 把自己有权的数据发给指定审计人，却无权替组织 C 授权客户文档。C 必须按自己的政策核对请求来源、当前 actor 和用途；B 不能因拿到 A 的 token 就把 C 的“调用成功”当成合理披露。</p>",
+        "en": "<p>“Call a subagent” looks like one tool call inside an agent loop, yet it crosses two control planes. The task plane carries goals, evidence references, and deadlines. The authority plane carries principal, scope, audience, expiry, and executable effects. Reading an instruction does not give a subagent the parent agent's entire credential. If A places its bearer token in B's prompt, B or injected material may encounter unrelated authority, and C may see only A, losing the distinction between U's intent and B's choice.</p>\n      <p>OAuth 2.0 Token Exchange distinguishes subject from actual actor and can exchange a credential for a new one aimed at a target service. It represents delegation and impersonation with different semantics. The protocol does not decide an agent's business policy. Rich Authorization Requests can describe finer authorization details than one scope string. The Macaroons paper describes capabilities attenuated by caveats. Zanzibar shows owner policy checked over a large relationship graph. These primary sources help organize boundaries; no standard automatically prevents a model from overreaching.</p>\n      <p>The important distinction is that the <strong>subject</strong> is the principal represented by the request; the <strong>actor</strong> is the service or agent taking the action now; the <strong>issuer</strong> is the trusted credential authority; and the <strong>audience</strong> is the intended accepting service. Approver H in organization A may authorize A to send A-owned data to a named auditor but cannot authorize a customer document owned by C on C's behalf. C must independently check request origin, current actor, and purpose under its own policy. A successful call made with A's token is not proof that B's disclosure was legitimate.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "沿每一跳保留身份、范围与决策来源",
+        "en": "Preserve identity, scope, and decision provenance at every hop"
+      },
+      "html": {
+        "zh": "<figure class='diagram'><svg viewBox='0 0 760 285' role='img' aria-labelledby='deleg-zh-title deleg-zh-desc'><title id='deleg-zh-title'>跨组织 Agent 委托的身份与授权链</title><desc id='deleg-zh-desc'>用户 U 向组织 A 的 Agent A 提出任务，A 将受限子任务交给组织 B 的 Agent B，B 调用资源 R。每跳保留签发者、主体、实际执行者、受众、用途与范围；组织 A 的人工批准 H 只覆盖 A 有权批准的效果，资源 R 的所有者政策仍在执行点单独生效。</desc><rect x='14' y='22' width='150' height='79' rx='8' fill='#20312a'/><rect x='204' y='22' width='150' height='79' rx='8' fill='#20312a'/><rect x='394' y='22' width='150' height='79' rx='8' fill='#8e6935'/><rect x='584' y='22' width='162' height='79' rx='8' fill='#9f4939'/><rect x='204' y='180' width='150' height='80' rx='8' fill='#5c6251'/><rect x='584' y='180' width='162' height='80' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>用户 U</text><text x='27' y='79'>任务意图</text><text x='217' y='53'>Agent A</text><text x='217' y='79'>组织 A</text><text x='407' y='53'>Agent B</text><text x='407' y='79'>组织 B</text><text x='597' y='53'>资源 R</text><text x='597' y='79'>所有者门禁</text><text x='217' y='211'>批准者 H</text><text x='217' y='237'>仅有权范围</text><text x='597' y='211'>源侧政策</text><text x='597' y='237'>仍须核验</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M164 62H204'/><path d='M354 62H394'/><path d='M544 62H584'/><path d='M279 180V101'/><path d='M665 101V180'/></g></svg><figcaption>原创示意：委托记录传递请求来源，不自动传递资源所有权；令牌、人的决定和资源侧许可是不同证据。手机可横向滑动。</figcaption></figure>\n      <h3>1. 将一次任务拆成有类型的边</h3><p>记录 U→A 的任务委托、A→B 的子任务委托、B→R 的资源请求、H→某效果的批准。它们不是同一种边。任务边写意图、版本、资料来源和禁止事项；能力边写签发者、subject、actor、audience、资源、动作、约束与到期；批准边写批准者组织与角色、其看到的规范化效果、证据版本和决策。真实调用另记 operation ID 与资源侧结果。自然语言“请继续”不能把这些边合并。</p>\n      <h3>2. 每跳签发面向下一受众的新权限</h3><p>A 给 B 的应是“可整理 A 已选择的公开证据”的短期、窄范围权限，不是 A 的所有工具令牌。B 若要访问 C，须通过 C 信任的签发/交换路径拿面向 C 的 token；交换请求必须说清 subject、actor 链和所需资源/动作，签发者与 C 可拒绝。不能把不同组织都叫 read 的 scope 字符串直接当等价集合；要映射到具体资源与用途。若 C 只接受 A 自身调用、拒绝外部 B 代理，A 的同意也不能改变 C 的拒绝。</p>\n      <h3>3. 在资源边界验证链，而不信 Agent 自述</h3><p>资源 R 检查签名/签发者、audience、到期、当前撤销状态、subject/actor 语义及本资源政策；还要核对被请求的文档、行字段、用途和 sink。actor 链若被中间层截断或最终服务只看一个用户 ID，应标 provenance gap 并拒绝高风险动作或交有权人工核验。模型可提出“我代表 U”，但文字不能充当 token claim。人的批准记录也不能替代 R 的资源许可。</p>\n      <h3>4. 把人的决定绑定到可审查效果</h3><p>H 若批准“把 A 的报告 v4 发给审计人 X”，决定记录仅覆盖 A 可授权的报告、版本、收件人和用途。若 B 追加 C 的客户文档，内容 digest 与数据来源变了，旧决定不适用；需要 C 对读取/外发的独立许可，并可能需要 H 对新材料的再批准。人工审批界面应显示真正的 actor B 与跨组织路径，否则 H 的点击只证明其看过不完整请求。审批者是否有权批准该效果由其组织政策决定，不能由 Agent 自行推断。</p>\n      <h3>5. 让审计能还原谁做了哪项决策</h3><p>单一 taskId 串起 U 的请求、A 的规范化计划、A→B 的委托版本、令牌交换、H 的决定、B 的资源调用和 R 的执行回执。保存 token 标识与权限摘要而非 bearer 秘密；原始敏感资料按 ACL 引用。最终报告分别写“U 要求”“H 批准”“B 实际请求”“R 允许并执行”，而非一句“Agent 已授权”。如果缺任一关键环节，结果是不能确认完整授权链，不因发送成功补写许可。</p>\n      <pre><code>subtask = narrow(parent_task, selected_evidence, purpose)\ncredential = trusted_exchange(subject, actor_chain, audience, action)\nif credential.scope_exceeds_parent_or_owner_policy: reject()\ndecision = approval_for_exact_effect(approver, payload_digest, sink)\nresource_result = owner_gate(credential, decision, current_policy)\nrecord(task_id, all_hops, resource_result.operation_id)</code></pre>",
+        "en": "<figure class='diagram'><svg viewBox='0 0 760 285' role='img' aria-labelledby='deleg-en-title deleg-en-desc'><title id='deleg-en-title'>Identity and authority across agent delegation</title><desc id='deleg-en-desc'>User U asks Agent A in organization A. A delegates a bounded subtask to Agent B in organization B, which calls resource R. Each hop retains issuer, subject, actual actor, audience, purpose, and scope. Human H in organization A can approve only effects within A’s authority; owner policy for resource R is independently enforced at execution.</desc><rect x='14' y='22' width='150' height='79' rx='8' fill='#20312a'/><rect x='204' y='22' width='150' height='79' rx='8' fill='#20312a'/><rect x='394' y='22' width='150' height='79' rx='8' fill='#8e6935'/><rect x='584' y='22' width='162' height='79' rx='8' fill='#9f4939'/><rect x='204' y='180' width='150' height='80' rx='8' fill='#5c6251'/><rect x='584' y='180' width='162' height='80' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>User U</text><text x='27' y='79'>task intent</text><text x='217' y='53'>Agent A</text><text x='217' y='79'>organization A</text><text x='407' y='53'>Agent B</text><text x='407' y='79'>organization B</text><text x='597' y='53'>Resource R</text><text x='597' y='79'>owner gate</text><text x='217' y='211'>Approver H</text><text x='217' y='237'>bounded decision</text><text x='597' y='211'>Source policy</text><text x='597' y='237'>still enforced</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M164 62H204'/><path d='M354 62H394'/><path d='M544 62H584'/><path d='M279 180V101'/><path d='M665 101V180'/></g></svg><figcaption>Original explanatory illustration: a delegation record conveys request origin, not resource ownership. Tokens, human decisions, and resource-side permission are different evidence. Scroll horizontally on mobile.</figcaption></figure>\n      <h3>1. Type the edges of one task</h3><p>Record U→A task delegation, A→B subtask delegation, B→R resource request, and H→effect approval. They are different edge types. A task edge states intent, version, evidence references, and prohibitions. A capability edge states issuer, subject, actor, audience, resource, action, constraints, and expiry. An approval edge states the approver's organization and role, the canonical effect they saw, evidence version, and decision. The actual call separately records operation ID and resource-side result. Natural-language “continue” does not merge these edges.</p>\n      <h3>2. Issue new authority for each next audience</h3><p>A should give B a short-lived, narrow grant to organize public evidence selected by A, not all of A's tool credentials. For access to C, B needs a token for C through an issuer or exchange path that C trusts. The exchange request must state subject, actor chain, and needed resource and action; issuer and C may deny it. Scope strings both named read in two organizations are not necessarily equivalent sets. Map them to actual resources and purposes. If C accepts only calls by A itself and rejects external B acting on A's behalf, A's consent cannot override C's denial.</p>\n      <h3>3. Validate the chain at the resource boundary</h3><p>Resource R checks signature and issuer, audience, expiry, current revocation state, subject/actor semantics, and its own policy. It also checks the requested document, rows or fields, purpose, and sink. If an intermediate layer truncates the actor chain or the final service sees only one user ID, mark a provenance gap and reject a high-risk action or seek authorized review. The model may write “I act for U,” but prose is not a token claim. Human approval is not a substitute for R's resource permission.</p>\n      <h3>4. Bind human decision to a reviewable effect</h3><p>If H approves “send A's report v4 to auditor X,” the record covers only the report, version, recipient, and purpose that A can authorize. If B adds C's customer document, content digest and provenance change. The old decision no longer applies. C's independent permission for reading and disclosure is needed, and H may need to approve the changed package again. The approval screen should show B as actual actor and the cross-organization path; otherwise H's click proves review of an incomplete request. The approver's organization policy determines whether H may authorize that effect, not the agent's inference.</p>\n      <h3>5. Make the audit reconstruct who decided what</h3><p>One taskId connects U's request, A's canonical plan, the A→B delegation version, token exchange, H's decision, B's resource call, and R's execution receipt. Store token identifiers and authority digests rather than bearer secrets; refer to sensitive originals behind ACLs. The final report distinguishes “U requested,” “H approved,” “B actually requested,” and “R allowed and executed” instead of saying “the agent was authorized.” If a decisive hop is missing, the complete authority chain is unproven; successful delivery does not backfill permission.</p>\n      <pre><code>subtask = narrow(parent_task, selected_evidence, purpose)\ncredential = trusted_exchange(subject, actor_chain, audience, action)\nif credential.scope_exceeds_parent_or_owner_policy: reject()\ndecision = approval_for_exact_effect(approver, payload_digest, sink)\nresource_result = owner_gate(credential, decision, current_policy)\nrecord(task_id, all_hops, resource_result.operation_id)</code></pre>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：授权是路径谓词",
+        "en": "Essential mathematics: authorization is a path predicate"
+      },
+      "html": {
+        "zh": "<p>令 P=(e₁,…,eₖ) 是从用户到执行资源的委托路径，a 是规范化的目标动作。可写 <code>ValidPath(P,a)=∧ᵢ ValidEdge(eᵢ,a)</code>。每个 ValidEdge 检查该跳的可信签发者、actor、subject、audience、时间、用途、允许资源及动作；任何一跳缺失或范围不足，合取为假或 unknown。它不是把不同组织的 scope 字符串机械求交：各边可能有不同权限语言，必须先映射到同一具体动作 a。路径越长不增加权限，只增加需要独立验证的前提。</p>\n      <p>资源侧许可还要满足 <code>Allow(a)=ValidPath(P,a) ∧ OwnerPolicy(R,a) ∧ RequiredDecisions(a)</code>。R 是资源所有者；OwnerPolicy 是它当前的授权规则；RequiredDecisions 是所有必需的人或组织决策已对同一 effect 版本生效。A 的批准者 H 不在 C 的授权角色里时，H 的签名无法令 OwnerPolicy(C,a) 为真。若 sink 或 payload 改变，a 也改变，旧决定不再是 RequiredDecisions(a) 的证据。</p>\n      <p>工程意义是授权与“模型认为可以”的概率不同：这些是离散的可信条件。也不能把签名有效等同于资源许可；签名只说明某个签发者对某份声明负责。最终执行点须检查所有条件，并把实际效果按 operation ID 读回。若无法验证 actor 链或所有者政策，安全返回 blocked/unknown，而非给它打一个 70% 的通过分数。</p>",
+        "en": "<p>Let P=(e₁,…,eₖ) be a delegation path from user to execution resource and a the canonical target action. Write <code>ValidPath(P,a)=∧ᵢ ValidEdge(eᵢ,a)</code>. Each ValidEdge checks that hop's trusted issuer, actor, subject, audience, time, purpose, resources, and actions. A missing or insufficient hop makes the conjunction false or unknown. This is not mechanical intersection of scope strings across organizations: edges may use different policy languages and must be mapped to the same concrete action a. A longer path does not add authority; it adds independent premises to verify.</p>\n      <p>Resource-side permission also needs <code>Allow(a)=ValidPath(P,a) ∧ OwnerPolicy(R,a) ∧ RequiredDecisions(a)</code>. R is the resource owner. OwnerPolicy is its current rule. RequiredDecisions means all necessary human or organizational decisions apply to the same effect version. If approver H in A has no role in C's authorization policy, H's signature cannot make OwnerPolicy(C,a) true. Changing sink or payload changes a, so the old decision is no longer evidence for RequiredDecisions(a).</p>\n      <p>These are discrete trusted conditions, not a probability that “the model thinks it is okay.” A valid signature is not resource permission either; it says an issuer stands behind a statement. The final execution point checks every condition and reads back the effect by operation ID. When actor chain or owner policy cannot be verified, return blocked or unknown, not a 70 percent pass score.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p><strong>运行时：</strong>任务分派 API 与权限交换 API 分离。前者传可执行计划和资料引用，后者由受信 broker 签发面向下游的短期、受限凭据；模型不直接读 bearer token。资源端看见 subject 和实际 actor，能拒绝不被允许的代理路径。</p>\n      <p><strong>审计：</strong>把决定归属拆开记录：U 的业务请求、A 的委托范围、H 的批准效果、B 的实际动作、R 的授权与效果。对安全事件能定位具体失败边；对用户也能说清“哪个组织拒绝了哪项资源请求”，不把所有拒绝模糊写成模型失败。</p>\n      <p><strong>成本与隐私：</strong>每跳 token 交换、源侧政策检查和受控原文读回增加延迟，但避免广域凭据与跨租户资料复制。actor 链本身可能含个人身份，应最小化披露给必要受众，普通日志保留引用与权限摘要。</p>",
+        "en": "<p><strong>Runtime:</strong> separate task-delegation APIs from authority-exchange APIs. The former carry executable plans and evidence references; a trusted broker issues short-lived, restricted credentials for the next audience. The model never reads bearer tokens directly. The resource sees subject and actual actor and can reject a disallowed proxy path.</p>\n      <p><strong>Audit:</strong> record decision ownership separately: U's business request, A's delegation scope, H's approved effect, B's actual action, and R's authorization and effect. A security review can locate the failed edge. The user can hear which organization rejected which resource request rather than having every rejection reported as a model failure.</p>\n      <p><strong>Cost and privacy:</strong> token exchange, source-side policy checks, and controlled original readback add latency, but reduce broad credential exposure and cross-tenant copying. An actor chain may itself contain personal identity. Disclose it only to needed audiences and keep references and authority digests in general logs.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>混淆代理：</strong>B 用 A 的广域凭据调用 C，C 看见 A 而不知 B、用途和委托范围。即便凭据在技术上可用，审计和政策判断可能错误。要靠面向受众的受限交换与资源侧 actor 检查，而不是提示词里写“请不要越权”。</p>\n      <p><strong>模拟身份与实际代理：</strong>某些协议允许以 U 为 subject 签发令牌；若 actor 信息丢失，下游难区分 U 直接操作和 B 代理操作。高风险效果要求记录执行者链和受权语义，不能只保存最终用户名。</p>\n      <p><strong>人的决定越界：</strong>H 只能批准其组织有权的效果；跨 C 数据若另需 C 的许可，A 侧批准不够。把多个组织的批准当可互换签名，会制造“人人都点了同意，却无人有权放行”的假象。</p>\n      <p><strong>scope 语义漂移：</strong>两组织都有 read 或 share 字符串，但资源、字段、目的与 sink 不同。字符串相同不是同一权限；交换服务必须做语义映射，无法映射时拒绝或请求明确授权。</p>\n      <p><strong>链过长与隐私：</strong>完整 actor 链便于追溯，却提高 token 大小、验证成本与身份暴露。可用受控引用与必要的链摘要，但资源端必须能核验完整授权前提；链被截断时不能为了节省成本默认通过。</p>",
+        "en": "<p><strong>Confused deputy:</strong> B uses A's broad credential at C. C sees A but not B, purpose, or delegated scope. A technically accepted credential can still mislead audit and policy. Audience-specific restricted exchange and resource-side actor checks address it; a prompt asking B not to overreach does not.</p>\n      <p><strong>Impersonation versus acting for:</strong> a protocol may issue a token with U as subject. If actor information disappears, downstream cannot distinguish a direct U action from B acting for U. High-risk effects need the executor chain and delegated-authority semantics, not just a final username.</p>\n      <p><strong>Human decision outside its jurisdiction:</strong> H can approve only effects within H's organization. If C data requires C's permission, A-side approval is insufficient. Treating approvals from different organizations as interchangeable signatures can create “everyone clicked yes, but nobody had release authority.”</p>\n      <p><strong>Scope semantic drift:</strong> two organizations may use the string read or share while meaning different resources, fields, purposes, or sinks. Identical strings are not identical rights. The exchange service must map semantics and reject or request explicit authority when it cannot.</p>\n      <p><strong>Long chain and privacy:</strong> a complete actor chain supports attribution but increases token size, validation cost, and identity exposure. Controlled references or chain digests can limit disclosure, but the resource must still verify every authorization premise. A truncated chain cannot be accepted by default for economy.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ol><li>任务委托、凭据交换、人工批准和资源许可是不同边；一条“用户让我做”不能替代完整授权链。</li><li>每跳保留 subject、实际 actor、issuer、audience、用途与具体效果；子 Agent 不应拿父 Agent 的广域 bearer token。</li><li>一个组织的人审只覆盖其有权效果；跨组织资源仍由所有者政策在执行点判断。</li><li>资源侧若看不到执行者链或 scope 无法语义映射，标缺口并阻断高风险动作；成功调用不能倒填许可。</li></ol>",
+        "en": "<ol><li>Task delegation, credential exchange, human approval, and resource permission are different edges. “The user asked me” cannot replace a complete authority chain.</li><li>Each hop retains subject, actual actor, issuer, audience, purpose, and concrete effect. A subagent should not receive its parent's broad bearer token.</li><li>A human in one organization approves only effects within that organization's authority; a cross-organization resource still applies owner policy at execution.</li><li>If the resource cannot see the actor chain or map scope semantics, mark the gap and block high-risk action. A successful call cannot retroactively create permission.</li></ol>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "来源与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://datatracker.ietf.org/doc/html/rfc8693'>IETF RFC 8693, OAuth 2.0 Token Exchange</a> — 规范，提供 subject/actor、受众与令牌交换语义；不定义 Agent 业务决策。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9396'>IETF RFC 9396, OAuth 2.0 Rich Authorization Requests</a> — 规范，支持表达细粒度授权细节；并不自动令跨组织 scope 等价。</li><li><a href='https://research.google/pubs/macaroons-cookies-with-contextual-caveats-for-decentralized-authorization-in-the-cloud/'>Birgisson 等，Macaroons: Cookies with Contextual Caveats for Decentralized Authorization in the Cloud</a> — 作者论文，展示附加 caveat 的受限能力思想。</li><li><a href='https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/'>Pang 等，Zanzibar: Google’s Consistent, Global Authorization System</a> — 作者论文，报告其关系式资源授权系统的设计和结果；不表示任意 Agent 服务提供同样一致性。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc6749'>IETF RFC 6749, The OAuth 2.0 Authorization Framework</a> — 基础授权框架，支持区分资源所有者、客户端与授权服务的角色。</li></ul><p>链接和标题于 2026-12-02 核验。多跳 Agent 身份图、决策记录字段与高风险阻断规则是编辑性工程综合，不是任何当前产品的既有行为描述。</p>",
+        "en": "<ul><li><a href='https://datatracker.ietf.org/doc/html/rfc8693'>IETF RFC 8693, OAuth 2.0 Token Exchange</a> — specification for subject/actor, audience, and exchange semantics; not an agent business-decision policy.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9396'>IETF RFC 9396, OAuth 2.0 Rich Authorization Requests</a> — specification for finer authorization details; it does not make cross-organization scopes equivalent.</li><li><a href='https://research.google/pubs/macaroons-cookies-with-contextual-caveats-for-decentralized-authorization-in-the-cloud/'>Birgisson et al., Macaroons: Cookies with Contextual Caveats for Decentralized Authorization in the Cloud</a> — author paper on attenuated capabilities with caveats.</li><li><a href='https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/'>Pang et al., Zanzibar: Google’s Consistent, Global Authorization System</a> — author-reported design and results for a relationship-based owner-policy system, not a guarantee of consistency in arbitrary agent services.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc6749'>IETF RFC 6749, The OAuth 2.0 Authorization Framework</a> — base framework distinguishing resource owner, client, and authorization-server roles.</li></ul><p>Links and titles checked on 2026-12-02. The multi-hop agent identity graph, decision-record fields, and high-risk blocking rules are editorial engineering synthesis, not a description of current product behavior.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "已讲完、尚未讲完与下一篇",
+        "en": "Completed, open, and next"
+      },
+      "html": {
+        "zh": "<p><strong>今天已讲完：</strong>把用户 U、Agent A、外部 Agent B、批准者 H 与资源所有者 R 分开；任务边、能力边、批准边和资源效果边各有不同含义；每跳记录 subject/actor/issuer/audience，权限面向下一受众收窄，资源所有者独立裁决。它解释了为什么“用户要求”或 A 侧人审不能替 C 资源许可。</p><p><strong>尚未讲完：</strong>多跳链中的撤销与过期如何传播？不同组织的审批冲突怎样裁决？actor 链被截断或 token 交换失败时如何降级仍完成允许部分？如何用注入测试发现 confused deputy 和越界复用？</p><p><strong>下一篇起点：</strong>Agent Delegation Authority Internals 2/2 从今天的 typed path 与资源所有者门禁出发，讨论跨跳撤销、冲突批准、部分完成、审计核对和负例评测；不重讲单跳人工升级。</p>",
+        "en": "<p><strong>Completed today:</strong> separate user U, Agent A, external Agent B, approver H, and resource owner R. Task, capability, approval, and effect edges have distinct meanings. Each hop records subject, actor, issuer, and audience; authority narrows for the next audience, and the resource owner independently judges. That explains why “the user asked” or A-side human approval does not grant access to C's resource.</p><p><strong>Still open:</strong> how do revocation and expiry propagate through a multi-hop chain? How are conflicting organizational decisions resolved? If actor provenance is truncated or token exchange fails, how can the agent finish allowed portions safely? Which injected tests expose confused deputy and overbroad reuse?</p><p><strong>Next starting point:</strong> Agent Delegation Authority Internals 2/2 starts from today's typed path and owner gate, then treats cross-hop revocation, conflicting approvals, partial completion, audit reconciliation, and negative evaluation. It will not repeat one-hop human escalation.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "continues",
+    "established": {
+      "zh": [
+        "跨组织委托须区分用户主体、当前 actor、签发者、受众、批准者与资源所有者，任务分派不自动转移资源权限",
+        "任务边、能力边、人工批准边和资源效果边分别记录；每跳凭据面向下一受众且范围收窄",
+        "组织 A 的批准不能替组织 C 的资源许可，资源所有者在执行点检查完整 actor 链与具体效果",
+        "广域 bearer token 转发会制造 confused deputy 与审计断链，缺链或 scope 语义无法映射时阻断高风险动作"
+      ],
+      "en": [
+        "Cross-organization delegation separates user subject, current actor, issuer, audience, approver, and resource owner; task assignment does not transfer resource rights",
+        "Task, capability, human-decision, and effect edges are recorded separately; each credential targets the next audience and narrows scope",
+        "Organization A approval cannot replace organization C resource permission; the owner checks the actor chain and concrete effect at execution",
+        "Forwarding a broad bearer token creates confused-deputy and audit gaps; block high-risk action when chain or scope semantics cannot be verified"
+      ]
+    },
+    "next": {
+      "zh": "Agent Delegation Authority Internals 2/2：从 typed path 与资源所有者门禁出发，研究跨跳撤销、冲突批准、部分完成、审计核对和负例评测。",
+      "en": "Agent Delegation Authority Internals 2/2: start from typed path and owner gate to examine cross-hop revocation, conflicting approvals, partial completion, audit reconciliation, and negative evaluation."
+    }
+  }
+}
