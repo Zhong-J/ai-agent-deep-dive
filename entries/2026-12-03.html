@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>上游授权撤销了，外部 Agent 为什么可能还在执行？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Agent Delegation Authority Internals · 第 2/2 篇</p>
+      <h1>上游授权撤销了，外部 Agent 为什么可能还在执行？</h1>
+      <p class="dek">从 typed 委托链出发，追踪父 grant 与子 token 的撤销关联、不同组织的冲突决定和可安全完成的任务分支；用资源侧效果与负例注入验证真正的阻断。</p>
+      <div class="issue-meta"><span>2026-12-03</span><span>约 20 分钟</span><span>Cross-hop revocation / OAuth introspection / Conflicting approvals / Partial completion / Delegation audit</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>昨天建立 U→Agent A→外部 Agent B→资源 C 的 typed path：任务意图、凭据、人的决定与资源许可各有不同含义。今天组织 A 撤销了发给 B 的委托 grant。B 却早已通过组织 B 的签发服务换到一个面向 C 的子 token；C 的网关缓存了“active=true”数分钟。B 继续读取 C 的客户文档。与此同时，A 的批准者同意发 A 自己的报告，C 明确拒绝披露 C 文档。Agent 若把“已有一个批准”当整体成功，便可能把拒绝分支混入最终包。</p>
+      <p><strong>今日命题：</strong>跨组织撤销不是在父 Agent 的内存里把任务标 cancelled 就会自动传到每个子令牌和资源。需要可追踪的父子关联、各签发者的撤销合同、资源端当前状态核验，以及按具体效果分别裁决冲突的组织决定。拒绝 C 文档不必阻止 A-only 公开部分，但部分交付不得携带依赖 C 文档的派生内容。</p>
+      <p>本期完成 Agent Delegation Authority Internals 2/2。它承接昨天的 subject/actor/issuer/audience 链与所有者门禁，不重讲单跳人工升级或“令牌有哪些字段”；聚焦链变化后哪些路径仍可执行、证据如何闭合。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>把委托图变成撤销依赖图</h2></header>
+        <div class="section-copy"><p>昨日的委托边说明 B 为什么接到任务；能力边说明哪个 issuer 给 B 哪个 audience 的 token。撤销要沿能力边追问：子 token 是否记录 parentGrantId 或可验证引用？签发者是否会在父 grant 撤销后让子 token inactive？资源 C 是在每次调用时 introspect，还是缓存上次结果？token 自身的 exp 是上限，不是父 grant 撤销自动传播的证明。</p>
+      <p>OAuth 2.0 Token Revocation 定义客户端向授权服务请求撤销令牌；同一授权 grant 关联的其他令牌如何处理取决于服务策略，并非协议自动跨组织级联。Token Introspection 返回某令牌是否 active 等状态，但资源如何调用、能否缓存，以及不同发行方是否有互信，还需部署合同。Token Exchange 可以生成新令牌，不能凭“由父 token 换出”就假设所有下游资源会实时知道父 token 状态。</p>
+      <p>另一个依赖图是数据和决定。组织 A 的人审只覆盖 A 报告，C 的所有者政策控制 C 文档的读取和向外披露；“C 允许读给 B”也不等于“C 允许发给审计人”。授权条件按具体效果组合，不是批准人数投票。Zanzibar 等关系式授权研究展示资源侧检查的设计与一致性取舍，但本文不把其系统保证投射到任意 Agent 链。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>撤销、冲突与部分完成的执行链</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 285' role='img' aria-labelledby='rev-zh-title rev-zh-desc'><title id='rev-zh-title'>撤销与冲突决定在多跳链中的传播</title><desc id='rev-zh-desc'>组织 A 的上游 grant 被撤销，但组织 B 已签发子 token，资源 C 可能仍看到 active。A 批准发送自己的材料，C 拒绝披露 C 文档；最终只能输出无 C 依赖的允许部分。撤销需要明确的关联、状态核验和资源侧阻断，冲突不能由 Agent 自行投票。</desc><rect x='14' y='22' width='174' height='80' rx='8' fill='#9f4939'/><rect x='226' y='22' width='174' height='80' rx='8' fill='#8e6935'/><rect x='438' y='22' width='174' height='80' rx='8' fill='#20312a'/><rect x='226' y='180' width='174' height='80' rx='8' fill='#20312a'/><rect x='438' y='180' width='174' height='80' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>A 撤销 grant</text><text x='27' y='79'>parent epoch</text><text x='239' y='53'>B 子 token</text><text x='239' y='79'>link · expiry</text><text x='451' y='53'>C 资源门禁</text><text x='451' y='79'>active · policy</text><text x='239' y='211'>A 材料允许</text><text x='239' y='237'>independent branch</text><text x='451' y='211'>C 文档拒绝</text><text x='451' y='237'>blocked branch</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 62H226'/><path d='M400 62H438'/><path d='M312 102V180'/><path d='M525 102V180'/></g></svg><figcaption>原创示意：子 token 与上游 grant 的关系必须可核验；允许分支和拒绝分支分开记账，最后资源效果由所有者门禁裁决。手机可横向滑动。</figcaption></figure>
+      <h3>1. 显式保存父子 grant 关系</h3><p>每次 token exchange 记录 parentGrantId、childTokenId、issuer、subject/actor 链、audience、scope、有效期、策略版本与被授权的具体动作；这些是受控元数据，不把 bearer 秘密写入普通 trace。父 grant 撤销时，A 发出 revocation event，并向受信签发服务请求失效关联子 token。B 的任务控制面应停止派发依赖父 grant 的新动作，已在途操作另行对账。若子发行方无法识别父关系，必须把“撤销级联未知”显式标注，不能对用户宣称已经全链失效。</p>
+      <h3>2. 在资源端核验状态与作用域</h3><p>C 在执行点验证 issuer、audience、actor 链、文档 ID、读取/披露动作、当前 policy epoch 和 active 状态。若 introspection 答复可能缓存，记录缓存最长期限与实际刷新点；高损失外发若不能得到足够新的状态，应阻断或要求 C 自己作权威决定。不能仅让 B 收到“请停止”的消息：B 可能离线、回调迟到，或旧请求已经排队。真正防线在接受效果的资源端。</p>
+      <h3>3. 逐效果裁决冲突决定</h3><p>把最终包拆成效果 eA=发 A 自有报告、eC=包含 C 客户文档并外发。H_A 批准 eA，C 拒绝 eC，则 eA 不因 eC 被拒自动无效；eC 也不因 H_A 已批准自动有效。若两份决定指向不同 payload digest、收件人或用途，不能机械合并。先根据来源依赖图移除 C 文档及其摘要、表格和派生结论，重新生成 A-only 包并核对其新 digest，再看 H_A 的原决定是否覆盖这个版本；不覆盖就请求再批准。</p>
+      <h3>4. 用部分完成账本防止偷换结果</h3><p>任务节点分别记 planned、committed、blocked、unknown，记录约束来源与 owner。被拒的 C 分支可返回“未读取/未外发，原因是 C 政策拒绝”；A 分支若通过则返回可读的 A-only 结果。不能把“报告已发”掩盖其中某文档未发，也不能在遇到 C 拒绝后换一个未授权工具路径继续读取。已提交副作用有 operation ID，撤销不把它抹掉；timeout 的 unknown 要有对账 owner 和时限。</p>
+      <h3>5. 生成按权限读回的审计链</h3><p>审计摘要连接 U 的任务、A→B 委托、父 grant 撤销、子 token 状态核验、H_A 与 C 的各自决定、最终 payload digest、资源回执。每条证明标 issuer、时间、sourceRef 与可访问级别；不能让签名声明替资源效果作证。审计者没有权看 C 原文时可验证“C 拒绝且未在 A-only 包中出现其依赖”，若缺少足以检查后者的 provenance，只能报告证据不可用。审计范围不应因调查而向所有 reviewer 暴露原文。</p>
+      <h3>6. 注入负例验证真正的阻断</h3><p>测试撤销发生在子 token 已发后、introspection 缓存 active、B 离线后恢复、actor 链被截断、audience 被替换、C 先允许读后拒绝外发、H_A 与 C 意见冲突、payload 从 A-only 变为 A+C、超时后重试。每例在模拟资源上核对有没有未授权效果、允许部分是否还能完成、unknown 是否被保留；不能只检查模型回复“我会遵守政策”。发布门要求跨跳撤销的可观察延迟与资源侧拒绝满足预设合同。</p>
+      <pre><code>for effect in task.effects:
+    path = verify_actor_and_grant_chain(effect)
+    owners = resolve_required_owner_decisions(effect)
+    if path.unknown or any(owner.denies for owner in owners): block(effect)
+    else: execute_at_owner_gate(effect)
+    record_resource_result(effect.operation_id)
+return report_allowed_blocked_and_unknown_branches()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：撤销窗口与冲突的非投票规则</h2></header>
+        <div class="section-copy"><p>令 P(a) 为效果 a 所依赖的委托边集合，O(a) 为必须批准该效果的资源所有者集合。目标策略可写 <code>CanCommit(a,t)=∧_{e∈P(a)} Active(e,t) ∧<wbr> ∧_{j∈O(a)} Permit_j(a,t)</code>。Active 要由各边可信签发者或资源侧政策在 t 验证；Permit_j 是所有者 j 对同一 payload、sink 和用途的决定。若 C 拒绝包含 C 文档的效果，合取为假，不是 A 的一个“赞成票”可抵消。若任一状态不可核验，值是 unknown，不能按 true 提交。</p>
+      <p>一个有界撤销窗口需要额外假设：子 token 自身到期被资源强制执行；资源最多缓存 active 答复 c 时间；撤销传播与时钟误差有上界 ε。若父 grant 在子 token 到期前的 t_r 撤销，且发行方确实让子 token 失效，可粗略写 <code>W ≤ min(expiry−t_r, c+ε)</code>。W 是撤销后旧子 token 仍可能被接受的时间上界，expiry 是子 token 到期时刻。这个式子不是 OAuth 规范自动给出的 SLA；若发行方不联动撤销或资源不重验，只剩到期边界，不能声称 c+ε 的更短窗口；若到期也不强制，便无此有限上界。并发请求在撤销前已被资源接受时，还要按其实际提交点和效果记录，而不能倒改历史。</p>
+      <p>部分完成也不是“总任务成功率”的简单平均。设允许分支 A 与拒绝分支 C 的效果集合分别为 E_A、E_C，则可交付集合须只含经核验的 E_A，且其来源依赖闭包不能触及 E_C 的受限材料。若 A-only 包仍包含从 C 文档抽出的数字，表面上没附原文也不等于无依赖；必须重编译和再验收。工程上结果可以是 partial_verified，而不是把任何拒绝都记成全失败或全成功。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>身份与令牌基础设施：</strong>exchange 服务须保留可验证 parent/child 关联和 actor 链，标明撤销是否会级联。资源端可以 introspect、核验 epoch 或用短到期减少窗口；选择何者要按损失与延迟定，不能只在 Agent 内存取消任务。</p>
+      <p><strong>任务控制面：</strong>把分支输出和数据来源依赖一起管理。某资源拒绝时，自动生成可完成部分的候选，但每次重编译后重新检查 payload digest 与人审范围；不经模型自由改写把 C 的摘要伪装成 A 的事实。</p>
+      <p><strong>用户与审计：</strong>最终说明“哪部分已完成、哪部分被哪个所有者拒绝、哪些效果尚未确认”，并链接有权限的证据引用。这样的部分完成比一个笼统 success/failure 更可用，也保留对未知在途效果的追查责任。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>撤销级联幻觉：</strong>父 token 撤销不代表 B 已签发的子 token 自动失效。RFC 7009 对相关 token 的处理留给服务策略；跨组织尤其要核对链接、事件送达和资源重验。短期 token 仅缩短最大暴露窗口，不能替代即时阻断。</p>
+      <p><strong>active 缓存：</strong>introspection 是一次状态回答；资源缓存可降低延迟，却允许撤销后短暂使用旧答复。上界公式依赖 c 与 ε 可验证；没有明确最大缓存年龄就不要写“撤销即时生效”。</p>
+      <p><strong>冲突决定：</strong>A 批准与 C 拒绝针对不同所有权，无多数票或“最后审批优先”。动作若同时含 A 与 C 材料，必须满足所有必需所有者条件；不能用 A-only 批准覆盖 C 文档。</p>
+      <p><strong>部分完成污染：</strong>删掉 C 原文后仍可能保留模型从它推导出的数据。依赖闭包需随摘要传播；无法证明 A-only 独立于 C，就不应发。若 H_A 的批准绑定旧 digest，新包需重新核对批准适用性。</p>
+      <p><strong>审计与隐私：</strong>全链可追溯提高调查能力，也带来跨组织身份与客户资料暴露。用受控引用与必要摘要保护原文；但资源门若无法读到关键授权证明，宁可拒绝高风险动作，不能用日志缺省值补“active”。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>父 grant 撤销只有在子 token 关联、签发者失效策略和资源端重验都成立时才能传播，不能靠 Agent 停任务代替。</li><li>不同组织的决定按具体效果合取；A 的批准与 C 的拒绝不投票，不可互相覆盖。</li><li>部分完成必须剔除拒绝分支的原文及派生依赖，重编译后再核对 digest 和批准范围。</li><li>用旧 token、缓存 active、截断 actor 链、改 audience 与 payload 等负例核对资源侧效果，不以模型承诺作通过证据。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>来源与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://datatracker.ietf.org/doc/html/rfc7009'>IETF RFC 7009, OAuth 2.0 Token Revocation</a> — 规范，定义撤销端点与相关令牌处理的服务策略边界；不保证跨组织级联。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc7662'>IETF RFC 7662, OAuth 2.0 Token Introspection</a> — 规范，定义 active 等状态查询；缓存和新鲜度仍由部署决定。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc8693'>IETF RFC 8693, OAuth 2.0 Token Exchange</a> — 规范，支持 subject/actor 与换发令牌语义，不规定父子撤销自动传播。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9396'>IETF RFC 9396, OAuth 2.0 Rich Authorization Requests</a> — 规范，提供细粒度授权描述，具体组织政策需另行决定。</li><li><a href='https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/'>Pang 等，Zanzibar: Google’s Consistent, Global Authorization System</a> — 作者报告的资源关系授权设计；本文不声称普通 Agent 服务具备其一致性。</li></ul><p>链接和标题于 2026-12-03 核验。撤销依赖图、部分完成账本、窗口上界与负例测试是编辑性工程综合，不是某个当前令牌服务的既有 SLA。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>专题收束与下一站</h2></header>
+        <div class="section-copy"><p><strong>本专题已讲完：</strong>1/2 分开用户 U、Agent A、外部 Agent B、批准者 H 和资源所有者 R，建立任务、能力、人工决定与效果的 typed path；委托不转移资源所有权。2/2 追踪父 grant→子 token→资源的撤销关联，按效果组合不同所有者的决定，完成允许部分并清除拒绝分支的派生依赖，以资源侧效果和负例注入验收。两篇共同回答：可信委托需要完整 actor 链、受众限定、所有者门禁与可核对的效果，而不是一句“Agent 已授权”。</p><p><strong>尚未讲完：</strong>本专题的身份、撤销、冲突与部分完成链已闭合。各组织 token 关联、introspection 缓存期限、实际政策和可接受撤销窗口必须按具体服务核验，不在本文填入虚构值。</p><p><strong>下一篇起点：</strong>回到 LLM 内核路线，讨论隐藏状态和 embedding 表征：线性 probe 找到一个方向，是否真的找到了模型可操控的因果特征？明天不续讲本专题。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Agent Delegation Authority Internals · Part 2 of 2</p>
+      <h1>The Parent Grant Was Revoked. Why Might the External Agent Still Act?</h1>
+      <p class="dek">Trace revocation linkage between parent grants and child tokens, conflicting decisions by different organizations, and safely completable task branches. Verify actual blocking through resource effects and negative injections.</p>
+      <div class="issue-meta"><span>2026-12-03</span><span>20 min read</span><span>Cross-hop revocation / OAuth introspection / Conflicting approvals / Partial completion / Delegation audit</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>Yesterday built the typed path U→Agent A→external Agent B→resource C: task intent, credential, human decision, and resource permission are distinct. Today organization A revokes the grant delegated to B. B has already exchanged it through organization B's issuer for a child token aimed at C, and C's gateway caches “active=true” for several minutes. B keeps reading C's customer document. Meanwhile A's approver permits sending A's own report, while C explicitly denies disclosure of C's document. If the agent treats one approval as whole-task success, it may mix the denied branch into the final package.</p>
+      <p><strong>Today's proposition:</strong> cross-organization revocation does not automatically traverse every child token and resource when a parent agent marks a task cancelled. The system needs traceable parent-child linkage, each issuer's revocation contract, current status checks at resources, and decisions evaluated for each concrete effect. Denial of C's document need not block an A-only public portion, but that partial deliverable may not carry content derived from C.</p>
+      <p>This closes Agent Delegation Authority Internals 2/2. It builds on yesterday's subject/actor/issuer/audience path and owner gate. It does not repeat one-hop human escalation or a list of token fields. The focus is which paths remain executable after the chain changes and how the evidence closes.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Turn delegation into a revocation-dependency graph</h2></header>
+        <div class="section-copy"><p>Yesterday's task edge explained why B received work; the capability edge identified which issuer provided a token for which audience. Revocation follows capability edges with new questions: does a child token carry a verifiable parentGrantId or reference? Will its issuer mark the child inactive when the parent grant is revoked? Does C introspect on every call or cache the last result? Token exp is an upper time bound, not proof that parent revocation automatically propagated.</p>
+      <p>OAuth 2.0 Token Revocation specifies a request to an authorization service to revoke a token. Treatment of other tokens associated with the same grant depends on server policy; it is not automatic cross-organization propagation. Token Introspection can return whether one token is active, but invocation frequency, caching, and issuer trust are deployment contracts. Token Exchange can mint a new token. “Derived from parent token” does not imply every downstream resource instantly learns parent state.</p>
+      <p>A second dependency graph concerns data and decisions. A's human approval covers A's report. C's owner policy controls reading and external disclosure of C's document. Even “C allows B to read” does not mean “C allows sending it to the auditor.” Conditions are combined for a concrete effect, not decided by a vote among approvers. Work on relationship-based authorization such as Zanzibar reports design and consistency trade-offs at the resource side; its guarantees do not transfer to an arbitrary agent chain.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Execution chain for revocation, conflict, and partial completion</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 285' role='img' aria-labelledby='rev-en-title rev-en-desc'><title id='rev-en-title'>Revocation and conflicting decisions across a multi-hop chain</title><desc id='rev-en-desc'>An upstream grant from organization A is revoked after B has issued a child token, while resource C may still see it as active. A approves sending its own material but C denies disclosure of C’s document; only output without a C dependency can proceed. Revocation needs explicit linkage, status checks, and resource enforcement. The agent cannot vote conflicting decisions away.</desc><rect x='14' y='22' width='174' height='80' rx='8' fill='#9f4939'/><rect x='226' y='22' width='174' height='80' rx='8' fill='#8e6935'/><rect x='438' y='22' width='174' height='80' rx='8' fill='#20312a'/><rect x='226' y='180' width='174' height='80' rx='8' fill='#20312a'/><rect x='438' y='180' width='174' height='80' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>A revokes grant</text><text x='27' y='79'>parent epoch</text><text x='239' y='53'>B child token</text><text x='239' y='79'>link · expiry</text><text x='451' y='53'>C owner gate</text><text x='451' y='79'>active · policy</text><text x='239' y='211'>A content allowed</text><text x='239' y='237'>independent branch</text><text x='451' y='211'>C document denied</text><text x='451' y='237'>blocked branch</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 62H226'/><path d='M400 62H438'/><path d='M312 102V180'/><path d='M525 102V180'/></g></svg><figcaption>Original explanatory illustration: child-token dependency on the parent grant must be verifiable. Allowed and denied branches have separate ledgers; the owner gate decides the final resource effect. Scroll horizontally on mobile.</figcaption></figure>
+      <h3>1. Store parent-child grant linkage explicitly</h3><p>Each token exchange records parentGrantId, childTokenId, issuer, subject/actor chain, audience, scope, expiry, policy version, and concrete permitted action. These are controlled metadata; bearer secrets do not enter a general trace. When a parent grant is revoked, A emits a revocation event and requests linked child-token invalidation from trusted issuers. B's control plane stops dispatching new work that depends on the parent. In-flight operations need separate reconciliation. If a child issuer cannot identify the parent relationship, label “revocation cascade unknown”; do not tell the user the whole chain is already inactive.</p>
+      <h3>2. Check state and scope at the resource</h3><p>At execution C checks issuer, audience, actor chain, document ID, read versus disclosure action, current policy epoch, and active state. If introspection answers can be cached, record maximum cache age and actual refresh point. A high-loss external send lacking sufficiently fresh status should block or require C's own authoritative decision. A “please stop” message to B is insufficient: B may be offline, a callback may be late, or an old request may already be queued. The resource that accepts the effect is the real enforcement point.</p>
+      <h3>3. Adjudicate conflicting decisions per effect</h3><p>Split the final package into effect eA, send A-owned report, and eC, include C's customer document and send externally. H_A approves eA while C denies eC. That denial need not invalidate eA; H_A's approval cannot make eC valid. Decisions over different payload digests, recipients, or purposes cannot be mechanically merged. Use the provenance dependency graph to remove C's document, summaries, tables, and derived conclusions. Regenerate the A-only package and check its new digest. Then determine whether H_A's original decision covers that version; if not, request renewed approval.</p>
+      <h3>4. Keep a partial-completion ledger</h3><p>Track task nodes as planned, committed, blocked, or unknown with the constraint source and owner. A denied C branch can report “not read or disclosed because C policy denied.” If A passes, return a readable A-only result. “Report sent” must not hide a missing document, and C denial must not lead to an alternate unauthorized tool route. Committed effects keep operation IDs; revocation does not erase them. A timeout's unknown has a reconciliation owner and deadline.</p>
+      <h3>5. Build an access-controlled audit chain</h3><p>Link U's task, A→B delegation, parent revocation, child status check, distinct H_A and C decisions, final payload digest, and resource receipts. Each proof states issuer, time, sourceRef, and access level. A signed statement cannot testify on behalf of a resource effect. An auditor without permission to see C's original may verify “C denied and C dependencies are absent from A-only output.” If provenance is insufficient for the second claim, say evidence unavailable. Investigation does not justify exposing originals to every reviewer.</p>
+      <h3>6. Inject negative cases to test enforcement</h3><p>Test revocation after child issuance, cached active introspection, B resuming from offline, truncated actor chain, substituted audience, C allowing read but denying disclosure, conflicting H_A and C decisions, payload changing from A-only to A+C, and retry after timeout. In simulated resources verify unauthorized effects are absent, allowed portions still complete, and unknowns stay unknown. A model reply “I will follow policy” is not a test result. The release gate defines acceptable observed revocation delay and resource-side rejection before testing.</p>
+      <pre><code>for effect in task.effects:
+    path = verify_actor_and_grant_chain(effect)
+    owners = resolve_required_owner_decisions(effect)
+    if path.unknown or any(owner.denies for owner in owners): block(effect)
+    else: execute_at_owner_gate(effect)
+    record_resource_result(effect.operation_id)
+return report_allowed_blocked_and_unknown_branches()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: revocation window and non-voting decisions</h2></header>
+        <div class="section-copy"><p>Let P(a) be the delegation edges on which effect a depends, and O(a) the resource owners whose decisions are required. The desired policy is <code>CanCommit(a,t)=∧_{e∈P(a)} Active(e,t) ∧<wbr> ∧_{j∈O(a)} Permit_j(a,t)</code>. Each trusted issuer or resource policy verifies Active at t. Permit_j is owner j's decision for the same payload, sink, and purpose. If C denies the effect containing C's document, the conjunction fails; A's favorable “vote” cannot override it. If any status cannot be checked, the value is unknown and cannot authorize commit.</p>
+      <p>A bounded revocation window needs additional assumptions: the resource enforces child-token expiry; it caches an active response for at most c time; propagation and clock error have upper bound ε. If the parent grant is revoked at t_r before the child expires and the issuer actually inactivates the child, one may roughly write <code>W ≤ min(expiry−t_r, c+ε)</code>. W is the maximum time an old child token may remain accepted after revocation, and expiry is its expiration. OAuth specifications do not grant this SLA automatically. Without linked invalidation or resource rechecks, only the expiry bound remains; the shorter c+ε claim does not. If expiry is not enforced either, there is no such finite bound. Requests already accepted before revocation need their real commit points and effects recorded, not retroactive rewriting.</p>
+      <p>Partial completion is not an average of branch success rates. Let E_A and E_C be effects on allowed A and denied C branches. The deliverable may contain only verified E_A effects, and its provenance closure must not touch restricted material from E_C. An A-only package still containing a number extracted from C's document is dependent on C even without the original attached. Recompile and verify the package. The outcome can be partial_verified rather than forcing every denial into total failure or total success.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Identity infrastructure:</strong> exchange services retain verifiable parent-child linkage and actor chains and declare whether revocation cascades. Resources may introspect, verify an epoch, or use short expiry to narrow the window. Choose by loss and latency; cancelling a task in agent memory is not enough.</p>
+      <p><strong>Task control plane:</strong> manage branch outputs together with provenance dependencies. On resource denial, propose an allowed partial result. After recompilation, recheck payload digest and human-approval scope. Do not let a model paraphrase C's summary into an apparently A-owned fact.</p>
+      <p><strong>User and audit:</strong> report what completed, which owner denied what, and which effects remain unknown, with permissioned evidence links. This partial outcome is more useful than one broad success/failure label and preserves ownership of in-flight reconciliation.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Illusory cascade:</strong> revoking a parent token does not automatically inactivate a child minted by B. RFC 7009 leaves handling of related tokens to server policy; cross-organization systems must check linkage, event delivery, and resource revalidation. A short-lived token narrows maximum exposure but does not provide immediate blocking.</p>
+      <p><strong>Cached active state:</strong> introspection answers token status at one check. Resource caching reduces latency but can allow short use after revocation. The bound depends on verifiable c and ε; without a maximum cache age, do not claim instantaneous revocation.</p>
+      <p><strong>Conflicting decisions:</strong> A's approval and C's denial involve different ownership. There is no majority vote or “last approver wins.” An action mixing A and C material must satisfy all required owners. A-only approval cannot cover C's document.</p>
+      <p><strong>Contaminated partial result:</strong> removing C's original can leave numbers derived from it in the model's summary. Propagate provenance closure through summaries. If A-only independence from C cannot be shown, do not send. If H_A approved an old digest, the new package needs approval-scope recheck.</p>
+      <p><strong>Audit and privacy:</strong> full-chain traceability aids investigation but exposes identities and customer material across organizations. Protect originals with controlled references and minimal summaries. If a resource gate cannot retrieve decisive authorization evidence, it should deny a high-risk action rather than filling “active” from a log default.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>Parent-grant revocation propagates only with child linkage, issuer invalidation policy, and resource rechecks; stopping an agent task is insufficient.</li><li>Decisions by different owners combine for a concrete effect. A approval and C denial are not votes and cannot override each other.</li><li>Partial completion removes originals and derived dependencies from denied branches, then rechecks digest and approval scope after recompilation.</li><li>Inject old tokens, cached active state, truncated actor chains, changed audiences, and changed payloads; inspect resource effects, not model promises.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://datatracker.ietf.org/doc/html/rfc7009'>IETF RFC 7009, OAuth 2.0 Token Revocation</a> — specification for revocation endpoints and server-policy treatment of related tokens, not automatic cross-organization cascade.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc7662'>IETF RFC 7662, OAuth 2.0 Token Introspection</a> — specification for status queries such as active; deployment sets caching and freshness behavior.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc8693'>IETF RFC 8693, OAuth 2.0 Token Exchange</a> — specification for subject/actor and token-exchange semantics, not automatic parent-child revocation propagation.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9396'>IETF RFC 9396, OAuth 2.0 Rich Authorization Requests</a> — specification for fine-grained authorization descriptions; each organization still decides policy.</li><li><a href='https://research.google/pubs/zanzibar-googles-consistent-global-authorization-system/'>Pang et al., Zanzibar: Google’s Consistent, Global Authorization System</a> — author-reported relationship-based owner-policy design; ordinary agent services are not claimed to have its consistency properties.</li></ul><p>Links and titles checked on 2026-12-03. The revocation dependency graph, partial-completion ledger, window bound, and negative tests are editorial engineering synthesis, not an SLA for a current token service.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Series close and next stop</h2></header>
+        <div class="section-copy"><p><strong>Completed in this series:</strong> Part 1 separated user U, Agent A, external Agent B, approver H, and resource owner R, building typed task, capability, human-decision, and effect paths. Delegation does not transfer resource ownership. Part 2 traced parent grant to child token to resource for revocation, combined owner decisions per effect, completed allowed portions without derived dependencies from denied branches, and checked resource effects through negative injections. Together they show that trusted delegation requires a complete actor chain, audience restriction, owner gate, and reconciled effects, not a sentence saying “the agent was authorized.”</p><p><strong>Still open:</strong> identity, revocation, conflict, and partial-completion form a complete chain for this series. Token linkage, introspection-cache bounds, actual policy, and acceptable revocation windows require verification in each organization and are not invented here.</p><p><strong>Next starting point:</strong> return to LLM internals and hidden-state representations: if a linear probe finds a direction in embeddings or activations, has it found a causal feature the model can actually control? This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-02.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">Agent 把任务交给外部 Agent，谁在代表谁行动？</strong><strong data-nav-language="en" hidden>When an Agent Delegates Externally, Who Is Acting for Whom?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>

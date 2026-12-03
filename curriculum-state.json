@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-02",
-  "latestIssueDate": "2026-12-02",
+  "generatedAt": "2026-12-03",
+  "latestIssueDate": "2026-12-03",
   "completedTopics": [
+    "agent-delegation-cross-hop-revocation-conflicting-approvals-partial-completion",
     "agent-observation-conditional-commit-revocation-retry-race-testing",
     "llm-uncertainty-calibration-information-value-agent-action-gates",
     "agent-verifier-calibration-selective-risk-escalation-online-audit",
@@ -34,6 +35,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "agent-delegation-authority-internals",
     "agent-observation-freshness-internals",
     "llm-uncertainty-internals",
     "agent-verifier-reliability-internals",
@@ -66,6 +68,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-03",
+      "topicId": "agent-delegation-cross-hop-revocation-conflicting-approvals-partial-completion",
+      "seriesId": "agent-delegation-authority-internals",
+      "part": 2,
+      "complete": true
+    },
     {
       "date": "2026-12-02",
       "topicId": "cross-organization-agent-delegation-subject-actor-authority-chain",
@@ -620,26 +629,5 @@
       "complete": false
     }
   ],
-  "pendingSeries": {
-    "id": "agent-delegation-authority-internals",
-    "nextPart": 2,
-    "established": {
-      "zh": [
-        "跨组织委托须区分用户主体、当前 actor、签发者、受众、批准者与资源所有者，任务分派不自动转移资源权限",
-        "任务边、能力边、人工批准边和资源效果边分别记录；每跳凭据面向下一受众且范围收窄",
-        "组织 A 的批准不能替组织 C 的资源许可，资源所有者在执行点检查完整 actor 链与具体效果",
-        "广域 bearer token 转发会制造 confused deputy 与审计断链，缺链或 scope 语义无法映射时阻断高风险动作"
-      ],
-      "en": [
-        "Cross-organization delegation separates user subject, current actor, issuer, audience, approver, and resource owner; task assignment does not transfer resource rights",
-        "Task, capability, human-decision, and effect edges are recorded separately; each credential targets the next audience and narrows scope",
-        "Organization A approval cannot replace organization C resource permission; the owner checks the actor chain and concrete effect at execution",
-        "Forwarding a broad bearer token creates confused-deputy and audit gaps; block high-risk action when chain or scope semantics cannot be verified"
-      ]
-    },
-    "next": {
-      "zh": "Agent Delegation Authority Internals 2/2：从 typed path 与资源所有者门禁出发，研究跨跳撤销、冲突批准、部分完成、审计核对和负例评测。",
-      "en": "Agent Delegation Authority Internals 2/2: start from typed path and owner gate to examine cross-hop revocation, conflicting approvals, partial completion, audit reconciliation, and negative evaluation."
-    }
-  }
+  "pendingSeries": null
 }
