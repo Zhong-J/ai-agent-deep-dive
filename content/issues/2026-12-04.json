@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-04",
+  "slug": "llm-hidden-state-linear-probes-decodability-causality-boundaries",
+  "readingMinutes": 20,
+  "topicId": "llm-hidden-state-linear-probes-decodability-causality-boundaries",
+  "series": {
+    "id": "llm-representation-causality-internals",
+    "title": {
+      "zh": "LLM Representation Causality Internals",
+      "en": "LLM Representation Causality Internals"
+    },
+    "part": 1,
+    "total": 2,
+    "complete": false
+  },
+  "title": {
+    "zh": "Probe 读出了模型“要调工具”，就找到了内部开关吗？",
+    "en": "A Probe Reads “Call a Tool.” Did It Find an Internal Switch?"
+  },
+  "dek": {
+    "zh": "从 Transformer hidden state 与线性 probe 出发，区分信息可读出、模型实际使用和干预后行为变化；设计控制实验，避免把高准确率当成可操控的因果特征。",
+    "en": "Start from Transformer hidden states and linear probes. Separate decodable information, what the model actually uses, and behavior under intervention; design controls so high probe accuracy is not mistaken for a causal switch."
+  },
+  "tags": [
+    "LLM internals",
+    "Linear probes",
+    "Residual stream",
+    "Activation patching",
+    "Causal interpretability"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>团队在模型某层最后一个 token 的 hidden state 上训练线性 probe，预测下一步是否会调用工具，留出集准确率 94%。于是有人说找到了“工具意图神经元”，准备沿 probe 权重方向加一个向量，让 Agent 更爱查证。可训练集中凡是带“请先查数据库”的 prompt 几乎都调用工具；probe 也许只认出了这串字，或认出某种任务模板。即使把它推高确实改变 tool-call token 的概率，也未必改善任务成功率，更不可能授予工具权限。</p>\n      <p><strong>今日命题：</strong>hidden state 中“可被一个简单分类器读出”只证明可解码的相关信息；模型是否依靠这份信息产生行动，需要受控干预；干预是否提升 Agent 外层任务结果，还要独立验收。把这三层合并，会把相关读数误称因果开关，甚至把模型内部改动当作权限门。</p>\n      <p>9 月 9 日已打开 Transformer 的 embedding、attention 与 residual stream。本期不重讲矩阵乘法的基本结构，而是问这些内部向量怎样被研究者解释。12 月 3 日的委托授权链也提醒：就算某个方向能促使模型产生工具调用，它仍不能改变 broker 和资源所有者的授权判断。</p>",
+        "en": "<p>A team trains a linear probe on the final-position hidden state at one model layer to predict whether the next step will call a tool. Held-out accuracy is 94 percent. Someone declares that they found a “tool-intent neuron” and proposes adding the probe-weight direction to make the agent check more often. Yet almost every training prompt containing “check the database first” leads to a tool call. The probe may recognize those words or a task template. Even if pushing the direction changes the probability of a tool-call token, that need not improve whole-task success and cannot grant tool authority.</p>\n      <p><strong>Today's proposition:</strong> “a simple classifier can read it from hidden state” establishes decodable correlation. Whether the model uses that information to choose an action requires controlled intervention. Whether intervention improves the outer agent task requires independent acceptance. Collapsing these claims turns a correlated readout into a supposed causal switch and can mistakenly promote model manipulation into an authorization gate.</p>\n      <p>September 9 introduced embeddings, attention, and the residual stream. This issue does not repeat the block diagram; it asks how researchers interpret those vectors. The delegation-authority series also reminds us that a direction which encourages a tool call cannot change the broker's or resource owner's authorization decision.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "从 Residual Stream 到可读出特征",
+        "en": "From residual stream to decodable features"
+      },
+      "html": {
+        "zh": "<p>在第 ℓ 层、第 t 个位置的 hidden state h_{ℓ,t} 是一个高维向量。它携带当前 prefix 经过多层变换后的信息，最终参与输出 logits；但每个坐标不是预先命名的“计划”“事实”或“权限”槽位。多个特征可以叠加，某个事实也可由不同子空间编码。Probe 是另一个训练出来的模型：冻结原 LLM，只用 h 预测人工标签。它“读得到”不意味着原 LLM 的下游计算在意 probe 方向。</p>\n      <p>Hewitt 与 Manning 的结构 probe 展示怎样在词表示中寻找句法结构；后续 probing 研究反复强调控制任务与基线的重要性。Amnesic Probing 尝试移除某些可读信息后观察行为，activation patching 在指定层/位置替换激活以观察输出变化。ROME 等事实编辑研究也报告了特定模型中的局部关联。这些是一手作者研究，结论受模型、数据、层位和干预方式约束，不代表所有“可 probe 的概念”都是可控开关。</p>\n      <p>对 Agent 工程尤其要分清对象：probe 标签是“模型下一步输出了 tool-call 格式”，不是“实际工具被执行”，更不是“任务被验证完成”。runtime 可能拒绝这个调用；工具也可能返回错误或旧数据。若训练标签来自模型自己的解释，还会把同一个偏差回灌给 probe。标签必须明确到 token 输出、runtime dispatch、资源效果或最终验收的哪一层。</p>\n      <p>Probe 常被误读为“模型在想什么”的透明窗口。实际上它只把一个冻结状态映射到研究者定义的标签；若标签本来由 prompt 的词面决定，probe 可以高分而不增加任何对内部决策的解释。要区分它是否超越表面线索，须把表面基线与同一任务的反事实措辞放在同一评估集。</p>",
+        "en": "<p>Hidden state h at layer ℓ and position t is a high-dimensional vector carrying information after several transformations of the current prefix. It contributes to final logits, but coordinates are not pre-named slots for “plan,” “fact,” or “permission.” Features can be superposed, and one fact can occupy several subspaces. A probe is another trained model: freeze the original LLM and predict an annotated label from h. Decodability does not show that the LLM's downstream computation cares about the probe direction.</p>\n      <p>Hewitt and Manning's structural probe demonstrated a way to seek syntactic structure in word representations; later probing work emphasized control tasks and baselines. Amnesic Probing removes some decodable information and observes behavior. Activation patching replaces activations at chosen layers and positions to measure output change. ROME reports localized factual-association edits in particular models. These are first-party author studies whose claims depend on model, data, layer, and intervention. They do not make every probe-readable concept a controllable switch.</p>\n      <p>For agent engineering the label level matters. “The model emitted tool-call syntax” is not “the runtime dispatched a tool,” much less “the task was verified complete.” A runtime may deny the call; a tool can fail or return stale data. If labels are drawn from the model's own explanation, the probe can inherit the same bias. State whether a label refers to token output, runtime dispatch, resource effect, or final acceptance.</p>\n      <p>A probe is often presented as a transparent window into “what the model is thinking.” Operationally it is a separate mapping from a frozen state to a label defined by the researcher. If that label is largely determined by prompt wording, a high score may add no insight about the computation that chooses an action. Compare it with a strong surface baseline on the same evaluation cases, and include paired tasks where wording changes while the required action stays fixed, or required action changes while the familiar wording stays. This is a harder test than a random train/test split.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "做出一个不自欺的 Probe 实验",
+        "en": "Run a probe experiment that can challenge itself"
+      },
+      "html": {
+        "zh": "<figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='probe-zh-title probe-zh-desc'><title id='probe-zh-title'>Probe 读数与干预证据的两条路径</title><desc id='probe-zh-desc'>同一 hidden state h 被线性 probe 读取并预测工具调用标签；另一路在特定层和位置替换或扰动 h，再观察模型 action logits 与最终行为。probe 准确只证明信息可被读出，干预效应才测试模型输出是否依赖该状态；两者都不证明外部任务已成功或授权。</desc><rect x='14' y='100' width='174' height='80' rx='8' fill='#20312a'/><rect x='226' y='22' width='174' height='80' rx='8' fill='#8e6935'/><rect x='226' y='178' width='174' height='80' rx='8' fill='#5c6251'/><rect x='438' y='178' width='174' height='80' rx='8' fill='#9f4939'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='131'>hidden state h</text><text x='27' y='157'>layer · position</text><text x='239' y='53'>Probe 读出</text><text x='239' y='79'>label prediction</text><text x='239' y='209'>干预 h</text><text x='239' y='235'>patch · ablate</text><text x='451' y='209'>模型行为</text><text x='451' y='235'>action logits</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 124H207V62H226'/><path d='M188 156H207V218H226'/><path d='M400 218H438'/></g><g fill='#514d44' font-family='sans-serif' font-size='14'><text x='450' y='71'>外部结果仍需独立验收</text></g></svg><figcaption>原创示意：读出、模型内干预、资源侧结果是逐级更强的不同证据；图中箭头不声称某个 probe 方向就是唯一因果机制。手机可横向滑动。</figcaption></figure>\n      <h3>1. 固定位置与标签合同</h3><p>对每个输入记录完整 prompt、模型版本、tokenizer、层 ℓ、位置 t、生成状态、h 的 dtype 与取值时机。以“下一 token 序列是否构成 tool-call 提案”为标签；不要混入 broker 实际派发或任务成功。训练/评估必须按任务模板、客户、工具名和时间分组切开，避免 probe 记住某个格式或关键词。若部署场景会换语言或工具 schema，留出这些切片单独测。</p>\n      <h3>2. 用强基线拆掉表面捷径</h3><p>先做只看 prompt 字面、长度、最后几个 token、工具名和任务类型的基线。若它也有 93% 准确率，hidden-state probe 的 94% 只增加有限证据。再做随机标签控制、低维或随机投影控制，并报告样本数与类不平衡；准确率高可能只因 90% 样本本来就不调用工具。评价分层 false positive/negative 和跨模板泛化，而不是只报一个总体分数。</p>\n      <h3>3. 查看层位变化与混杂</h3><p>同一标签在早层可读，可能因为 prompt 已明确写“调用工具”；在后层更易读，也可能因输出格式已形成。比较不同位置和层的 probe，固定数据与容量，避免给某层更大的分类器。对抗性配对：保留“先查数据库”措辞但禁用工具、去掉这句话却提供必须查询的事实缺口。若 probe 随措辞而不随真正行动需求变化，它读的是混杂线索。</p>\n      <h3>4. 用最小干预测试模型是否使用信息</h3><p>选择同一任务的 clean 与 corrupt 输入，在精确对齐的层/位置替换 h，或沿候选方向做小幅扰动，再看目标 action logit 和完整动作分布。干预要有随机方向、无关位置与等范数幅度作为对照；还要检查生成质量和非目标行为变化。若改变输出，只能说该干预影响了这个模型在这些输入上的行为，不能立即称“工具意图被定位”。若无效，也不能断言信息无用：模型可能用冗余或非线性路径。</p>\n      <p>整向量 patch 会同时搬运许多特征，找到敏感层位不等于识别唯一“工具意图”变量；而若 patch 发生在动作格式已经决定之后，它也可能只改写输出语法。应比较决策前后位置、单方向扰动与整向量替换，并检查其他动作 logits 是否一起移动。证据要能排除“我只是把模型推离正常状态”。</p>\n      <h3>5. 把外层验收留在独立系统</h3><p>对有权限的只读任务可在隔离环境比较 probe 引导前后的工具调用正确率、证据覆盖、成本与最终 verifier verdict；对外发等不可逆动作，使用模拟 sink，权限门保持不变。若只是 tool-call token 增加，却没有更多正确查证，改动可能在制造噪声。任何激活编辑都不能替代真实工具 schema、授权、来源核查和资源侧效果读回。</p>\n      <pre><code>h = capture(model, layer, position, exact_input)\nprobe = fit_linear_probe(h_train, independent_labels)\ncompare(prompt_baseline, grouped_holdout, control_labels)\npatched = intervene_at_same_site(clean_h, corrupt_run)\nmeasure(model_action_change, collateral_behavior)\nverify_task_outcomes_in_isolation()</code></pre>",
+        "en": "<figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='probe-en-title probe-en-desc'><title id='probe-en-title'>Probe readout and intervention evidence are different paths</title><desc id='probe-en-desc'>A linear probe reads hidden state h and predicts a tool-call label. A separate path replaces or perturbs h at a selected layer and position, then observes action logits and model behavior. Probe accuracy shows information is decodable; intervention tests dependence of model output on that state. Neither proves external task success or authority.</desc><rect x='14' y='100' width='174' height='80' rx='8' fill='#20312a'/><rect x='226' y='22' width='174' height='80' rx='8' fill='#8e6935'/><rect x='226' y='178' width='174' height='80' rx='8' fill='#5c6251'/><rect x='438' y='178' width='174' height='80' rx='8' fill='#9f4939'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='131'>hidden state h</text><text x='27' y='157'>layer · position</text><text x='239' y='53'>Probe readout</text><text x='239' y='79'>label prediction</text><text x='239' y='209'>Intervene on h</text><text x='239' y='235'>patch · ablate</text><text x='451' y='209'>Model behavior</text><text x='451' y='235'>action logits</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 124H207V62H226'/><path d='M188 156H207V218H226'/><path d='M400 218H438'/></g><g fill='#514d44' font-family='sans-serif' font-size='14'><text x='450' y='71'>External outcome needs separate check</text></g></svg><figcaption>Original explanatory illustration: readout, model intervention, and resource outcome are distinct evidence levels. Arrows do not claim one probe direction is the unique causal mechanism. Scroll horizontally on mobile.</figcaption></figure>\n      <h3>1. Fix site and label contract</h3><p>For every input record full prompt, model version, tokenizer, layer ℓ, position t, generation state, activation dtype, and capture point. Label whether the next generated sequence forms a tool-call proposal. Do not mix in broker dispatch or task success. Split training and evaluation by task template, customer, tool name, and time so the probe cannot memorize a format or keyword. If deployment changes language or tool schema, evaluate those slices separately.</p>\n      <h3>2. Use strong baselines to expose surface shortcuts</h3><p>Start with baselines using prompt text, length, final tokens, tool name, and task type. If one reaches 93 percent while the hidden-state probe reaches 94, the extra evidence is small. Add random-label controls and low-dimensional or random-projection controls, and report sample size and class imbalance. High accuracy can simply reflect a dataset where 90 percent of cases never call tools. Report stratified false positives and negatives and generalization to held-out templates, not only one aggregate score.</p>\n      <h3>3. Inspect layer/position patterns and confounding</h3><p>A label readable in early layers may be visible because the prompt explicitly says “call a tool.” Greater readability in later layers may reflect the output format already forming. Compare probes across layers and positions with identical data and capacity. Construct paired challenges: retain the phrase “check the database first” while tools are unavailable, and remove that phrase while a decisive fact must be fetched. If the probe tracks phrasing rather than real need for action, it reads a confounder.</p>\n      <h3>4. Use a minimal intervention to test model use</h3><p>Take clean and corrupted inputs for the same task and patch h at precisely aligned layer and position, or perturb a candidate direction by a small amount. Observe target-action logits and the full action distribution. Include random directions, irrelevant positions, and equal-norm magnitudes as controls; check generation quality and unintended behavior changes. An output shift says that intervention affects this model on these inputs, not that “tool intent was located.” No shift does not prove irrelevance either: redundant or nonlinear paths may carry the information.</p>\n      <p>Whole-vector patching transports many features at once. Finding a sensitive site is therefore not the same as identifying a unique “tool-intent” variable. A patch applied after the action format has already formed might change only output syntax rather than the earlier choice to seek evidence. Compare pre-decision and late positions, one-direction perturbations and full-vector replacements, and inspect whether unrelated action logits move together. These controls help distinguish a targeted mechanism from merely pushing the model into an unusual state.</p>\n      <h3>5. Keep outer acceptance independent</h3><p>For permitted read-only tasks, compare tool-call appropriateness, evidence coverage, cost, and final verifier outcomes before and after probe-guided changes in isolation. For external sends or other irreversible effects, use a simulated sink and keep authority gates unchanged. More tool-call tokens without more correct checking may just add noise. Activation editing cannot replace tool schemas, authorization, source checks, or resource-side effect readback.</p>\n      <pre><code>h = capture(model, layer, position, exact_input)\nprobe = fit_linear_probe(h_train, independent_labels)\ncompare(prompt_baseline, grouped_holdout, control_labels)\npatched = intervene_at_same_site(clean_h, corrupt_run)\nmeasure(model_action_change, collateral_behavior)\nverify_task_outcomes_in_isolation()</code></pre>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：可读出与因果效应的区别",
+        "en": "Essential mathematics: decodability versus causal effect"
+      },
+      "html": {
+        "zh": "<p>线性 probe 可写成 <code>q(y=1|h)=σ(wᵀh+b)</code>。h 是冻结模型的 hidden state，y 是定义好的 tool-call 提案标签，w 与 b 是另行训练的 probe 参数，σ 把分数映射到 0–1。若 q 对留出样本有预测力，只证明某种关于 y 的信息能被线性读出。q 未必经过概率校准；它也没有证明原模型内部使用 w 来作决策。对模型或 prompt 换版，w 还可能失效。</p>\n      <p>坐标的解释也不唯一。设可逆基变换 <code>h′=Ah</code>，同时把 probe 权重写成 <code>w′=A⁻ᵀw</code>，则 <code>w′ᵀh′=wᵀh</code>。A 是可逆矩阵；改变表示坐标与权重后，probe 预测不变。这个思想实验说明“第 417 维就是工具意图”缺少基不变意义，并非说可随便改变真实模型而保持全部行为。更重要的是，原模型可能用分布在多个方向的功能回路。</p>\n      <p>干预测试可以比较 <code>Δ=logit_action(patched)−logit_action(base)</code>。patched 指在规定层位替换/扰动 h 后的同一模型运行，base 是未改动运行，logit_action 是目标动作 token 或规范化动作的模型分数。Δ 非零是局部模型行为效应，不是任务成功率提升；两次运行须对齐输入、位置和解码，并有等范数对照。真实 Agent 成功还由 runtime 是否执行、工具是否返回有效证据和资源是否允许决定，不能由 Δ 代数推出。</p>",
+        "en": "<p>A linear probe can be written <code>q(y=1|h)=σ(wᵀh+b)</code>. Here h is a frozen model hidden state, y is the defined tool-call-proposal label, w and b are separately trained probe parameters, and σ maps a score to 0–1. Predictive q on held-out examples means some information about y is linearly decodable. q may not be probability-calibrated. Nor does it show that the original model internally uses w to decide. Model or prompt changes may invalidate w.</p>\n      <p>Coordinates are not uniquely interpretable. Under an invertible change of basis <code>h′=Ah</code> and transformed probe weights <code>w′=A⁻ᵀw</code>, we get <code>w′ᵀh′=wᵀh</code>. A is an invertible matrix. The probe prediction is unchanged after changing representation coordinates and weights. This thought experiment shows why “dimension 417 is tool intent” lacks a basis-independent meaning. It does not say one can arbitrarily alter the actual model while preserving all behavior. The model may use a functional circuit distributed across several directions.</p>\n      <p>An intervention compares <code>Δ=logit_action(patched)−logit_action(base)</code>. patched is the same model with h replaced or perturbed at a specified site; base is the unmodified run. logit_action is a model score for the target action token or canonical action. Nonzero Δ is a local model-behavior effect, not improved task success. Align input, position, and decoding and include equal-norm controls. Real agent success still depends on runtime dispatch, valid tool evidence, and resource authorization; Δ cannot algebraically establish it.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p><strong>诊断：</strong>probe 可以定位哪些层/位置包含某任务属性的可读信息，为失效案例选研究点；不能直接给运行时一条“内部工具意图已确定”的发布门。对未知任务、语言和工具 schema 要重做评测。</p>\n      <p><strong>控制：</strong>若激活干预或 steering 能减少某类错过查证的情况，仍要测其他动作、成本与滥用概率。模型内部偏好只是候选行为策略；资源侧权限、数据域限制与不可逆提交门保持独立。</p>\n      <p><strong>研究投资：</strong>高 probe 准确率便宜且容易展示，真正的因果验证需要成对输入、层位对齐、干预对照和任务级结果。先确定要解决的 Agent 失败模式，再决定是否值得为内部机制付出这笔实验成本。</p>",
+        "en": "<p><strong>Diagnosis:</strong> a probe can locate layers and positions where task-related information is readable, helping choose sites for failure investigation. It cannot itself become a runtime release gate called “internal tool intent confirmed.” Re-evaluate on new tasks, languages, and tool schemas.</p>\n      <p><strong>Control:</strong> if activation intervention or steering reduces missed tool checks in one slice, measure other actions, cost, and misuse risk too. Internal model preference is a candidate behavior policy. Resource authority, data-domain restrictions, and irreversible-commit gates remain separate.</p>\n      <p><strong>Research investment:</strong> high probe accuracy is cheap and easy to show. Causal validation needs paired inputs, aligned sites, intervention controls, and whole-task outcomes. Choose the agent failure mode first, then decide whether internal-mechanism experiments justify their cost.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>数据泄漏：</strong>按随机样本切分会让同一模板同时进入训练和评估，probe 记住关键词也能高分。按任务/客户/工具分组并做反事实措辞配对，才更接近部署中的泛化。</p>\n      <p><strong>标签层混淆：</strong>把 model proposal、runtime dispatch、资源效果、最终任务成功混成“调用工具”，会让 probe 的准确率不可解释。明确每一层的标签与独立验收；不能用模型自述作外部结果真值。</p>\n      <p><strong>干预离流形：</strong>大幅沿 w 加向量可能把 h 推到训练中几乎没有的区域，导致乱码或广泛行为变化。局部小幅、等范数随机对照与副作用测量可减少误判，却不能完全证明自然运行时也采用同一机制。</p>\n      <p><strong>冗余与补偿：</strong>删掉一个可读方向而模型仍会调用工具，不代表这个信息从未被使用，可能有多条路径；反之改变调用概率也可能是扰动了通用格式特征。需要跨层、跨位置、跨任务的收敛证据。</p>\n      <p><strong>权限边界：</strong>激活编辑可改变模型输出，却不能改变资源侧允许的效果。把内部“想调用”当权限会重演委托链中的越界问题；模型层和执行层须分别验收。</p>",
+        "en": "<p><strong>Data leakage:</strong> random row splits can place the same template in train and evaluation; memorizing keywords can produce a high score. Group by task, customer, and tool, and use paired counterfactual phrasings to approach deployment generalization.</p>\n      <p><strong>Label-level confusion:</strong> combining model proposal, runtime dispatch, resource effect, and final task success under “called a tool” makes accuracy uninterpretable. Define labels at each layer and independently accept outcomes; model self-description is not ground truth for external results.</p>\n      <p><strong>Off-manifold intervention:</strong> a large addition along w may move h into a region rarely seen in training, producing garbled output or broad behavior changes. Small local changes, equal-norm random controls, and collateral measurement reduce false conclusions, but cannot fully prove the model uses that same mechanism naturally.</p>\n      <p><strong>Redundancy and compensation:</strong> removing one readable direction while the model still calls a tool does not show the information was never used; other paths may remain. Conversely a changed tool-call probability may reflect a disturbed generic formatting feature. Seek convergent evidence across layers, positions, and tasks.</p>\n      <p><strong>Authority boundary:</strong> activation editing changes model output, not the effects a resource allows. Treating an internal “wants to call” signal as permission repeats the delegation-chain mistake. Evaluate model and execution layers separately.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ol><li>线性 probe 高分只证明 hidden state 中有可读的相关信息，不证明原模型使用该方向作决策。</li><li>先定层位、位置、标签与强 prompt 基线，再用分组留出和措辞配对拆除捷径。</li><li>activation patching/ablation 能测试局部模型行为依赖，但需对照、对齐和副作用检查；无效也不证明信息无关。</li><li>模型 action logit 的变化不等于 Agent 任务成功或资源授权，外层效果仍需独立验收。</li></ol>",
+        "en": "<ol><li>High linear-probe accuracy shows decodable correlated information in hidden state, not that the original model uses that direction to decide.</li><li>Fix layer, position, label, and strong prompt baselines before grouped holdouts and paired phrasings challenge shortcuts.</li><li>Activation patching or ablation tests local behavioral dependence but needs alignment, controls, and collateral checks; a null result does not prove irrelevance.</li><li>A changed action logit is neither whole-task success nor resource permission. Accept the outer effect independently.</li></ol>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "来源与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://aclanthology.org/N19-1419/'>Hewitt 与 Manning，A Structural Probe for Finding Syntax in Word Representations</a> — 原始论文，展示用 probe 研究表征中的可读结构；不是 Agent 工具意图研究。</li><li><a href='https://arxiv.org/abs/2102.12452'>Belinkov，Probing Classifiers: Promises, Shortcomings, and Advances</a> — 作者综述，讨论 probe 控制与解释边界。</li><li><a href='https://arxiv.org/abs/2006.00995'>Elazar 等，Amnesic Probing: Behavioral Explanation with Amnesic Counterfactuals</a> — 作者论文，研究移除可读信息后的行为变化。</li><li><a href='https://arxiv.org/abs/2309.16042'>Zhang 与 Nanda，Towards Best Practices of Activation Patching in Language Models: Metrics and Methods</a> — 作者论文，说明 patching 度量和方法选择影响结论。</li><li><a href='https://arxiv.org/abs/2202.05262'>Meng 等，Locating and Editing Factual Associations in GPT</a> — 作者报告特定模型中事实关联的定位与编辑，不代表所有特征可线性控制。</li></ul><p>链接和标题于 2026-12-04 核验。本文的工具调用 probe 案例、对照方案与 Agent 权限边界是编辑性工程综合，不是某个当前模型的实测行为。</p>",
+        "en": "<ul><li><a href='https://aclanthology.org/N19-1419/'>Hewitt and Manning, A Structural Probe for Finding Syntax in Word Representations</a> — original probe study of decodable structure, not an agent-tool-intent experiment.</li><li><a href='https://arxiv.org/abs/2102.12452'>Belinkov, Probing Classifiers: Promises, Shortcomings, and Advances</a> — author survey of controls and interpretation limits.</li><li><a href='https://arxiv.org/abs/2006.00995'>Elazar et al., Amnesic Probing: Behavioral Explanation with Amnesic Counterfactuals</a> — author study of behavior after removing decodable information.</li><li><a href='https://arxiv.org/abs/2309.16042'>Zhang and Nanda, Towards Best Practices of Activation Patching in Language Models: Metrics and Methods</a> — author study of how patching metrics and methods affect conclusions.</li><li><a href='https://arxiv.org/abs/2202.05262'>Meng et al., Locating and Editing Factual Associations in GPT</a> — author-reported localization and editing in particular models, not general proof that all features are linearly controllable.</li></ul><p>Links and titles checked on 2026-12-04. The tool-call probe example, control design, and agent authority boundary are editorial engineering synthesis, not measured behavior of a current model.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "已讲完、尚未讲完与下一篇",
+        "en": "Completed, open, and next"
+      },
+      "html": {
+        "zh": "<p><strong>今天已讲完：</strong>hidden state probe 的对象与标签合同；可读出、原模型是否使用、干预后是否改变行为是不同证据级别。线性 probe 的坐标没有唯一语义，需强 prompt 基线、分组留出和对抗性措辞配对。局部 patching 可以提出因果问题，却不能直接证明任务成功或权限。</p><p><strong>尚未讲完：</strong>怎样设计跨层 activation patching、direction ablation 与 steering 的更严谨对照？如何识别 off-manifold 干预、冗余路径和补偿，量化目标行为与非目标副作用，并决定是否值得将内部控制信号用于 Agent 系统？</p><p><strong>下一篇起点：</strong>LLM Representation Causality Internals 2/2 从今天的 probe 与标签合同出发，详细构造 clean/corrupt 成对实验、局部干预、跨任务复核和 Agent 发布门；不重讲 probe 准确率的含义。</p>",
+        "en": "<p><strong>Completed today:</strong> the hidden-state probe object and label contract; decodability, original-model use, and behavior under intervention are different evidence levels. Linear-probe coordinates lack unique meaning, so strong prompt baselines, grouped holdouts, and adversarial phrasing pairs are needed. Local patching can ask a causal question but does not directly prove task success or authority.</p><p><strong>Still open:</strong> how should cross-layer activation patching, direction ablation, and steering be controlled more rigorously? How can we detect off-manifold changes, redundant paths, and compensation; measure target behavior and collateral effects; and decide whether an internal control signal belongs in an agent system?</p><p><strong>Next starting point:</strong> LLM Representation Causality Internals 2/2 starts from today's probe and label contract, then builds clean/corrupt paired experiments, local intervention, cross-task review, and an agent release gate without repeating what probe accuracy means.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "continues",
+    "established": {
+      "zh": [
+        "hidden state 是按模型、层位、位置定义的高维表征，线性 probe 高分仅证明标签信息可被读出",
+        "tool-call 提案、runtime 派发、资源效果和任务成功是不同标签层，不能混作一个 probe 真值",
+        "强 prompt 基线、控制标签、分组留出与措辞配对用于排除 probe 记模板或词面捷径",
+        "局部 activation patching 测模型行为依赖，须有对齐与对照；action logit 变化不等于任务成功或授权"
+      ],
+      "en": [
+        "Hidden state is a high-dimensional representation at a specified model, layer, and position; high linear-probe accuracy shows decodable label information only",
+        "Tool-call proposal, runtime dispatch, resource effect, and task success are distinct label levels, not one probe target",
+        "Strong prompt baselines, control labels, grouped holdouts, and paired phrasing rule out template or lexical shortcuts",
+        "Local activation patching tests model-behavior dependence with alignment and controls; action-logit change is not task success or authority"
+      ]
+    },
+    "next": {
+      "zh": "LLM Representation Causality Internals 2/2：从 probe 与标签合同出发，做 clean/corrupt 成对实验、局部干预、冗余/离流形诊断和 Agent 发布门。",
+      "en": "LLM Representation Causality Internals 2/2: start from probe and label contracts, then run clean/corrupt paired experiments, local interventions, redundancy and off-manifold diagnostics, and an agent release gate."
+    }
+  }
+}

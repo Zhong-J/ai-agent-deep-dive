@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-03",
-  "latestIssueDate": "2026-12-03",
+  "generatedAt": "2026-12-04",
+  "latestIssueDate": "2026-12-04",
   "completedTopics": [
     "agent-delegation-cross-hop-revocation-conflicting-approvals-partial-completion",
     "agent-observation-conditional-commit-revocation-retry-race-testing",
@@ -68,6 +68,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-04",
+      "topicId": "llm-hidden-state-linear-probes-decodability-causality-boundaries",
+      "seriesId": "llm-representation-causality-internals",
+      "part": 1,
+      "complete": false
+    },
     {
       "date": "2026-12-03",
       "topicId": "agent-delegation-cross-hop-revocation-conflicting-approvals-partial-completion",
@@ -629,5 +636,26 @@
       "complete": false
     }
   ],
-  "pendingSeries": null
+  "pendingSeries": {
+    "id": "llm-representation-causality-internals",
+    "nextPart": 2,
+    "established": {
+      "zh": [
+        "hidden state 是按模型、层位、位置定义的高维表征，线性 probe 高分仅证明标签信息可被读出",
+        "tool-call 提案、runtime 派发、资源效果和任务成功是不同标签层，不能混作一个 probe 真值",
+        "强 prompt 基线、控制标签、分组留出与措辞配对用于排除 probe 记模板或词面捷径",
+        "局部 activation patching 测模型行为依赖，须有对齐与对照；action logit 变化不等于任务成功或授权"
+      ],
+      "en": [
+        "Hidden state is a high-dimensional representation at a specified model, layer, and position; high linear-probe accuracy shows decodable label information only",
+        "Tool-call proposal, runtime dispatch, resource effect, and task success are distinct label levels, not one probe target",
+        "Strong prompt baselines, control labels, grouped holdouts, and paired phrasing rule out template or lexical shortcuts",
+        "Local activation patching tests model-behavior dependence with alignment and controls; action-logit change is not task success or authority"
+      ]
+    },
+    "next": {
+      "zh": "LLM Representation Causality Internals 2/2：从 probe 与标签合同出发，做 clean/corrupt 成对实验、局部干预、冗余/离流形诊断和 Agent 发布门。",
+      "en": "LLM Representation Causality Internals 2/2: start from probe and label contracts, then run clean/corrupt paired experiments, local interventions, redundancy and off-manifold diagnostics, and an agent release gate."
+    }
+  }
 }
