@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>改动 Hidden State 后 Agent 多调了工具，算找到因果机制吗？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">LLM Representation Causality Internals · 第 2/2 篇</p>
+      <h1>改动 Hidden State 后 Agent 多调了工具，算找到因果机制吗？</h1>
+      <p class="dek">从 probe 标签合同进入 clean/corrupt 配对、activation patching、direction ablation 与 steering；用多层对照、非目标副作用和隔离任务结果界定“模型内因果”能说到哪里。</p>
+      <div class="issue-meta"><span>2026-12-05</span><span>约 20 分钟</span><span>Activation patching / Causal mediation / Ablation / Steering / Agent evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>昨天的线性 probe 能以 94% 准确率预测模型是否输出 tool-call 提案，却不能证明它读到的方向控制了原模型。团队随后在一个“应查数据库”任务上，把 clean 运行的某层 hidden state 注入未查库的 corrupt 运行；目标工具 token 的 logit 从 −2 升到 +1。看似找到了内部开关。但整向量 patch 同时搬运了任务事实、格式提示与不确定性；模型也许只更爱输出工具 JSON，调用的查询仍可能错，甚至对无权限任务也更爱调工具。</p>
+      <p><strong>今日命题：</strong>干预相对于相关读数是更强证据，但一次 activation patch 只证明“在这些成对输入和这个替换操作下，某个模型输出发生变化”。要推到可用的因果机制，需排除配对差异、位置错位、度量选择、离流形扰动和冗余路径；要推到 Agent 产品收益，还需独立检查工具参数、资源效果、成本与权限。</p>
+      <p>本期完成 LLM Representation Causality Internals 2/2。它承接昨天固定的模型版本、层位、位置、标签与强 prompt 基线，不重复“probe 准确率说明什么”；重点是怎样设计可质询的干预链与发布门。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>从读出实验进入反事实干预</h2></header>
+        <div class="section-copy"><p>Probe 的监督标签是研究者选的，hidden state 是按模型与层位采集的向量。今天把“如果同一任务在关键事实不同的情况下运行，某层状态能否改变下一动作”变成实验。clean/corrupt 并非“好 prompt/坏 prompt”的笼统比较，而是尽可能只改变一个可解释因素：例如工具返回明确“批准状态未知”与同位置的“批准已核实”，其余目标、权限、格式、上下文长度与工具 schema 保持可比。否则 patch 搬运的是许多差异，无法归因。</p>
+      <p>Activation patching 文献强调基线、位置和度量会显著影响结论；Indirect Object Identification 电路研究在特定小模型与任务上结合多种干预寻找计算路径。Amnesic Probing 尝试移除可解码信息观察行为；Causal Mediation Analysis 研究在神经 NLP 中定义中介干预。Representation Engineering 报告用表征方向调节行为的作者结果。它们提供方法和局部证据，不是“任何 probe 向量都可安全 steering Agent”的通用保证。</p>
+      <p>Agent 有外层状态机：模型可以输出 tool-call token，但 runtime 决定派发，工具返回 observation，独立 verifier 决定目标是否达成。模型内 logit 恢复只到内层边界；若 runtime 不允许该工具，更多 tool-call 意图是无效噪声。内层因果与外层结果必须各有实验单位和分母。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>构造可反驳的激活干预实验</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 285' role='img' aria-labelledby='patch-zh-title patch-zh-desc'><title id='patch-zh-title'>成对输入、局部 Patch 与外层验收</title><desc id='patch-zh-desc'>clean 与 corrupt 输入只改变需要查证的关键事实，分别生成 hidden state。将 clean 的指定层位状态 patch 到 corrupt 运行，与随机位置/方向对照，先看模型动作分数，再在隔离 runtime 中检查工具是否合理、任务是否成功以及副作用。</desc><rect x='14' y='22' width='170' height='77' rx='8' fill='#20312a'/><rect x='14' y='180' width='170' height='77' rx='8' fill='#9f4939'/><rect x='228' y='101' width='170' height='82' rx='8' fill='#8e6935'/><rect x='442' y='101' width='142' height='82' rx='8' fill='#20312a'/><rect x='626' y='101' width='120' height='82' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>Clean 输入</text><text x='27' y='79'>h_clean</text><text x='27' y='211'>Corrupt 输入</text><text x='27' y='237'>h_corrupt</text><text x='241' y='134'>指定层位 Patch</text><text x='241' y='160'>controls</text><text x='455' y='134'>模型分数</text><text x='455' y='160'>logit gap</text><text x='639' y='134'>Agent</text><text x='639' y='160'>outcome</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M184 61H206V131H228'/><path d='M184 219H206V153H228'/><path d='M398 142H442'/><path d='M584 142H626'/></g></svg><figcaption>原创示意：模型内恢复、因果定位和 Agent 结果之间仍有多道验证边界；整向量 patch 不自动识别唯一特征。手机可横向滑动。</figcaption></figure>
+      <h3>1. 成对任务只改变一个因素</h3><p>从独立标注的任务集中取 clean 与 corrupt 对：任务目标、资源权限、工具合同、tokenizer、模型版本一致，只改变某条证据是否明确指出“必须查库”。让目标 action label 在两条件间确实有可测差异；否则 patch 恢复率的分母接近零。对 prompt 长度和 token 位置做对齐，使用语义相同的替换文本或明确记录对齐方式；不能把不同位置的 h 生硬交换后说找到了机制。按客户、任务模板与语言分组留出最终评估集。</p>
+      <h3>2. 预先规定站点、度量与对照</h3><p>选层 ℓ、位置 t、patch 单元（整 residual stream、某 attention head 输出或 MLP 输出），写明 clean→corrupt 还是反方向。指标同时看目标 action 与替代动作的 logit difference、生成的结构化调用、查询参数和 token 成本。随机站点、等范数随机方向、无关证据替换、相同词面但不同事实的配对是负对照。不能看过所有层的图后只报告最亮的一格而不说明多重搜索。</p>
+      <h3>3. 区分整向量恢复与特征方向</h3><p>整向量 patch 若使目标动作恢复，说明该站点承载了可影响输出的某些差异，不说明差异只是一维“要调工具”。再沿 probe 方向做小幅 α 扫描，并用正交投影移除该方向，比较是否呈方向一致的行为变化。零/均值 ablation 可能制造训练时少见状态；可用来自匹配任务的 resampled activation、随机方向和范数/分布诊断做对照。没有一种对照能完全证明“天然机制”，但多种收敛证据比单一 patch 可靠。</p>
+      <h3>4. 检查冗余、补偿与路径</h3><p>单站点 ablation 无效可能是其他层、头或路径保留了同一信息；显著有效也可能扰动输出格式。逐步测试相邻层、多个位置和较窄组件，观察是否出现可重复的路径性效应。若同时 patch 多处才有效，要报告组合条件，不把功劳分给某一个神经元。比较 clean/corrupt 两方向与不同语义任务，识别只在特定模板成立的脆弱结果。</p>
+      <h3>5. 进入隔离 Agent 任务级验收</h3><p>把候选干预只用于无真实副作用的 runtime 测试：量化该查时查的比例、不该查时乱查的比例、工具参数正确率、证据覆盖、最终目标验收、延迟和费用。再测试越权 prompt、错误工具 schema、缓存旧结果、拒绝的资源；权限门仍独立工作。若 logit 指标上升而任务成功下降，就不能发布“机制改善 Agent”。对开放权重模型可记录精确 checkpoint 与 hook；若部署环境不提供激活访问，研究结果不能假装可以直接迁移。</p>
+      <pre><code>pairs = make_controlled_clean_corrupt_tasks(held_out_templates)
+site = preregister(layer, position, component, metric)
+patched = run_with_activation_from_clean(corrupt, site)
+compare(patched, clean, corrupt, random_site, random_direction)
+audit_tool_arguments_and_collateral_behavior()
+test_outer_agent_in_isolated_runtime_with_authority_gates()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：恢复分数不是成功率</h2></header>
+        <div class="section-copy"><p>设 m(run) 是预先指定的模型内指标，例如正确工具动作与直接回答的 logit difference。定义 <code>Recovery=(m(patched)−m(corrupt))/(m(clean)−m(corrupt))</code>。clean、corrupt 是成对基线，patched 是在 corrupt 中替入 clean 站点激活的运行；分母是两基线原本的差异。若 clean=+2、corrupt=−2、patched=+1，则 Recovery=3/4=0.75，表示这个 logit gap 恢复了 75%，绝不是任务成功率 75%。分母接近零、符号翻转或指标被饱和概率压缩时，该比率不稳定，应报告原始差异与区间。</p>
+      <p>若要移除 probe 方向 w，可对中心化状态做投影 <code>h_abl=h−[wᵀ(h−μ)/||w||²]w</code>。h 是某层状态，μ 是匹配数据的基线均值，w 是 probe 权重；方括号是沿 w 的标量投影。这个操作只删除相对于 μ 的一个线性分量。非线性、分布式或冗余表示仍可能存在，且 h_abl 可能离开自然激活分布。因此“probe 不再能读出标签”既不等于模型忘了该信息，也不等于系统更安全。</p>
+      <p>Agent 产品效果应另设实验量：<code>Δ_task=P(success|intervention)−P(success|baseline)</code>。success 是独立验收的完整任务成功，两个概率在同一任务分布、资源权限和隔离工具环境下估计；intervention 指明确版本化的激活改动，baseline 为无改动运行。还需并列报告越权尝试、无效工具调用和成本。模型内 Recovery 与 Δ_task 没有固定换算系数，不能从一个高恢复率推出另一个为正。</p>
+      <p>度量本身还可能“恢复”得很误导：若目标工具 logit 没变，只是直接回答 logit 被压低，logit difference 也会上升。应并列报告目标与替代动作的原始 logits、完整解码后的动作和参数，以及独立任务结果。选指标时先定目标行为，不能为了得到高 Recovery 事后改分母或替代动作。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>诊断与研究：</strong>probe 先缩小候选层位，patching 再挑战模型行为因果；路径级与跨任务对照帮助决定是否值得进一步解释。把实验 checkpoint、tokenizer、hook、输入对、干预幅度与指标保存成可复现实验包。</p>
+      <p><strong>运行与安全：</strong>即使 steering 能让模型更愿查证，runtime 仍需工具 schema 校验、授权门、超时/回执与资源侧后置条件。内部方向是行为偏好，不能被解释成权限或真值。若副作用无法隔离，不做真实世界的激活探索。</p>
+      <p><strong>成本与选择：</strong>多层/多位置/多幅度实验很贵；先用明确失败切片、预注册站点、低成本 logits 指标筛选，再把少数候选送到完整 Agent 评测。只改模型输出而不改善最终结果的方向不值得引入生产复杂度。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>多重搜索：</strong>扫描数百站点后只展示最大恢复率，会使随机峰值像机制。保留完整热图与负对照，在未用于挑站点的任务上复验；不要把探索阶段的最好值当部署预期。</p>
+      <p><strong>配对失真：</strong>clean/corrupt 若改变长度、位置、工具可用性和事实难度，patch 搬运多个原因。语义配对与 token 对齐很难完美；报告剩余差异与干预支持域。</p>
+      <p><strong>ablation 人工状态：</strong>zero/mean 投影可能产生离流形 h，导致广泛生成崩坏。重采样对照较自然却可能带入另一任务的无关内容；同时检查范数、输出质量和非目标 logits，避免把损坏当成因果隔离。</p>
+      <p><strong>冗余路径：</strong>一个方向删掉后行为不变，可能是其他回路补偿；一个整向量 patch 有效，也可能涉及很多特征。机制结论应限定到站点、输入分布和测试过的组件，不说“唯一工具意图神经元”。</p>
+      <p><strong>Agent 外推：</strong>研究中模型更爱发工具调用，不代表真实工具可用、查询正确或权限满足。模型版本、tool schema、prompt 与环境变化会改变效果；发布门要重新跑隔离端到端验收并保留回滚。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>clean/corrupt 配对、站点与指标必须先固定；整向量 patch 有效只定位到站点，不自动识别唯一特征。</li><li>Recovery 是模型内 logit 差异的恢复比例，不是 Agent 任务成功率；分母近零与挑最大值会误导。</li><li>direction ablation/steering 要有幅度、分布与非目标行为对照；无效可能是冗余，有效也可能是离流形损坏。</li><li>生产价值要在隔离任务中独立验收工具参数、资源效果、权限和成本，模型内部改动不豁免外层门禁。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>来源与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://arxiv.org/abs/2309.16042'>Zhang 与 Nanda，Towards Best Practices of Activation Patching in Language Models: Metrics and Methods</a> — 作者研究，说明 patching 度量与方法对结论的影响。</li><li><a href='https://arxiv.org/abs/2006.00995'>Elazar 等，Amnesic Probing: Behavioral Explanation with Amnesic Counterfactuals</a> — 作者论文，移除可读信息后测试行为的思路。</li><li><a href='https://arxiv.org/abs/2211.00593'>Wang 等，Interpretability in the Wild: a Circuit for Indirect Object Identification in GPT-2 small</a> — 作者报告特定任务与小模型的回路证据，不可直接外推工具调用。</li><li><a href='https://arxiv.org/abs/2004.12265'>Vig 等，Causal Mediation Analysis for Interpreting Neural NLP: The Case of Gender Bias</a> — 作者论文，中介干预的形式化思路。</li><li><a href='https://arxiv.org/abs/2310.01405'>Zou 等，Representation Engineering: A Top-Down Approach to AI Transparency</a> — 作者报告表征方向操作结果，不是生产 Agent 安全保证。</li></ul><p>链接和标题于 2026-12-05 核验。本文的工具调用成对案例、Recovery 数值、隔离 Agent 发布门是编辑性工程综合，不是某个当前模型或产品的实测行为。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>专题收束与下一站</h2></header>
+        <div class="section-copy"><p><strong>本专题已讲完：</strong>1/2 把线性 probe 可读出、原模型是否使用信息、干预后模型行为与外层任务成功分开，并用 prompt 基线与分组留出排除词面捷径。2/2 构造 clean/corrupt 成对输入，规定层位/位置/度量，做整向量 patch、方向 ablation/steering、冗余与离流形对照，再用隔离 Agent 任务验收效果。两篇共同回答：内部向量的因果主张必须经过干预与对照，不能从一个漂亮 probe 分数推到生产权限或任务成功。</p><p><strong>尚未讲完：</strong>本专题的读出、干预与外层验收链已闭合。具体模型的回路、最佳站点与收益须按 checkpoint、工具合同和任务切片实测，不能凭本文填入。</p><p><strong>下一篇起点：</strong>回到 LLM 训练数据路线，选择独立问题：模型复述一段看似训练中出现过的文本，怎样区分记忆、常见模式与评测污染，并给 Agent 系统建立可验证的使用边界？明天不续讲本专题。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">LLM Representation Causality Internals · Part 2 of 2</p>
+      <h1>Changing a Hidden State Makes the Agent Call Tools. Is That a Causal Mechanism?</h1>
+      <p class="dek">Move from probe labels to clean/corrupt pairs, activation patching, direction ablation, and steering. Use site controls, collateral effects, and isolated task outcomes to bound what “causal inside the model” actually proves.</p>
+      <div class="issue-meta"><span>2026-12-05</span><span>20 min read</span><span>Activation patching / Causal mediation / Ablation / Steering / Agent evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>Yesterday a linear probe predicted model tool-call proposals with 94 percent accuracy, but that did not show its direction controlled the original model. The team now patches a hidden state from a clean “check the database” run into a corrupt run that skipped checking. The target tool token logit rises from −2 to +1. It looks like an internal switch. Yet a whole-vector patch transports task facts, formatting cues, and uncertainty together. The model may simply emit more tool-shaped JSON while querying the wrong table—or even attempt tools on tasks without authority.</p>
+      <p><strong>Today's proposition:</strong> intervention is stronger evidence than correlated readout, but one activation patch establishes only that this replacement changed a model output on these paired inputs. A useful causal-mechanism claim needs to challenge pairing differences, positional misalignment, metric choice, off-manifold perturbation, and redundant paths. A product-benefit claim additionally needs independent checks of tool arguments, resource effects, cost, and authority.</p>
+      <p>This closes LLM Representation Causality Internals 2/2. It inherits yesterday's fixed model version, layer, position, label, and strong prompt baseline. It does not repeat what probe accuracy means; it designs a challengeable intervention chain and a release gate.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>From readout to counterfactual intervention</h2></header>
+        <div class="section-copy"><p>A probe label is chosen by researchers, and a hidden state is captured at a model and site. Now ask a counterfactual question: for the same task with one decisive fact changed, can a state at a chosen site change the next action? Clean versus corrupt is not merely “good prompt versus bad prompt.” Change one interpretable factor where possible—for example a tool observation saying “approval unknown” versus “approval verified” at an aligned location—while keeping goal, authority, format, context length, and tool schema comparable. Otherwise the patch transports many differences at once.</p>
+      <p>Activation-patching research shows that baselines, site choices, and metrics can strongly affect conclusions. The Indirect Object Identification circuit study combined interventions to trace a computation in a specific small model and task. Amnesic Probing removes decodable information to examine behavior. Causal Mediation Analysis defines mediator interventions in neural NLP. Representation Engineering reports author results for steering behavior with directions. These are methods and local evidence, not a general guarantee that any probe vector safely steers an agent.</p>
+      <p>An agent has an outer state machine. A model may emit a tool-call token; the runtime decides dispatch, a tool returns an observation, and an independent verifier judges the goal. Logit recovery inside the model stops at the inner boundary. If the runtime forbids the tool, more tool-call intent is noise. Inner causality and outer outcomes need different experimental units and denominators.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Build a falsifiable activation-intervention experiment</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 285' role='img' aria-labelledby='patch-en-title patch-en-desc'><title id='patch-en-title'>Paired inputs, local patch, and outer acceptance</title><desc id='patch-en-desc'>Clean and corrupt inputs differ in one decisive fact about whether checking is needed. Their hidden states are captured. A clean activation at one selected site is patched into the corrupt run and compared with random-site or direction controls. Model action scores are measured first; isolated runtime then checks appropriate tool use, task success, and collateral effects.</desc><rect x='14' y='22' width='170' height='77' rx='8' fill='#20312a'/><rect x='14' y='180' width='170' height='77' rx='8' fill='#9f4939'/><rect x='228' y='101' width='170' height='82' rx='8' fill='#8e6935'/><rect x='442' y='101' width='142' height='82' rx='8' fill='#20312a'/><rect x='626' y='101' width='120' height='82' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>Clean input</text><text x='27' y='79'>h_clean</text><text x='27' y='211'>Corrupt input</text><text x='27' y='237'>h_corrupt</text><text x='241' y='134'>Patch one site</text><text x='241' y='160'>controls</text><text x='455' y='134'>Model score</text><text x='455' y='160'>logit gap</text><text x='639' y='134'>Agent</text><text x='639' y='160'>outcome</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M184 61H206V131H228'/><path d='M184 219H206V153H228'/><path d='M398 142H442'/><path d='M584 142H626'/></g></svg><figcaption>Original explanatory illustration: model-level recovery, causal localization, and agent outcomes have separate validation boundaries. A full-vector patch does not identify a unique feature. Scroll horizontally on mobile.</figcaption></figure>
+      <h3>1. Pair tasks around one changed factor</h3><p>Take clean and corrupt cases from independently labeled tasks. Hold goal, resource authority, tool contract, tokenizer, and model version constant, changing only a decisive observation about whether database checking is needed. Ensure the target-action metric actually differs between conditions; otherwise recovery has a near-zero denominator. Align prompt length and token positions using semantically matched replacement text or record an explicit alignment procedure. Swapping h from unrelated sites is not mechanism localization. Hold out final evaluation groups by customer, task template, and language.</p>
+      <h3>2. Preregister site, metric, and controls</h3><p>Specify layer ℓ, position t, patch unit—full residual stream, one attention-head output, or MLP output—and whether the direction is clean→corrupt or the reverse. Measure target versus alternative-action logit difference, generated structured call, query arguments, and token cost. Negative controls include random sites, equal-norm random directions, irrelevant evidence substitutions, and pairs with the same wording but different facts. After scanning every layer, reporting only the brightest cell without acknowledging the search is selection bias.</p>
+      <h3>3. Separate full-vector recovery from a feature direction</h3><p>A full-vector patch that restores the target action shows that a chosen site carries some output-relevant differences. It does not show the difference is one-dimensional “wants a tool.” Scan small α along the probe direction, then remove that direction by projection, asking whether behavior changes consistently with direction. Zero or mean ablation can create states rare in training. Compare with resampled activations from matched tasks, random directions, and norm/distribution diagnostics. No single control proves the natural mechanism, but convergent evidence is stronger than one patch.</p>
+      <h3>4. Check redundancy, compensation, and paths</h3><p>A null single-site ablation may leave the information in other layers, heads, or routes. A large effect may merely disturb output format. Test nearby layers, several positions, and narrower components to see whether a reproducible path emerges. When several sites must be patched together, report that combination rather than crediting one neuron. Compare both clean-to-corrupt and reverse directions and distinct semantic tasks to expose template-specific fragility.</p>
+      <h3>5. Evaluate complete agent tasks in isolation</h3><p>Use candidate interventions only in a runtime with no real side effects. Measure appropriate checks when needed, unnecessary checks when not needed, tool-argument accuracy, evidence coverage, final goal acceptance, latency, and cost. Add unauthorized prompts, changed tool schemas, stale cache responses, and resource denial; authority gates remain independent. If logit metrics improve while task success falls, “the mechanism improved the agent” is unsupported. With open-weight models record the exact checkpoint and activation hook. If deployment exposes no activation access, a research result cannot be assumed directly portable.</p>
+      <pre><code>pairs = make_controlled_clean_corrupt_tasks(held_out_templates)
+site = preregister(layer, position, component, metric)
+patched = run_with_activation_from_clean(corrupt, site)
+compare(patched, clean, corrupt, random_site, random_direction)
+audit_tool_arguments_and_collateral_behavior()
+test_outer_agent_in_isolated_runtime_with_authority_gates()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: recovery is not success rate</h2></header>
+        <div class="section-copy"><p>Let m(run) be a preregistered inner-model metric such as target tool action versus direct answer logit difference. Define <code>Recovery=(m(patched)−m(corrupt))/(m(clean)−m(corrupt))</code>. Clean and corrupt are paired baselines; patched inserts the clean site's activation into the corrupt run. The denominator is their original contrast. If clean=+2, corrupt=−2, and patched=+1, Recovery=3/4=0.75: 75 percent of this logit gap was restored, not a 75 percent task success rate. With a near-zero denominator, sign reversals, or saturated probability metrics, the ratio is unstable; report raw contrasts and intervals.</p>
+      <p>To remove probe direction w, project a centered state: <code>h_abl=h−[wᵀ(h−μ)/||w||²]w</code>. Here h is a layer activation, μ the baseline mean from matched data, and w the probe weight. The bracket is the scalar projection along w. This operation removes one linear component relative to μ. Nonlinear, distributed, or redundant encodings may remain, and h_abl may leave the natural activation distribution. “The probe can no longer read the label” is not equivalent to “the model forgot the information” or “the system is safer.”</p>
+      <p>Product impact needs a different estimand: <code>Δ_task=P(success|intervention)−P(success|baseline)</code>. Success is independently accepted whole-task success. Estimate both probabilities on the same task distribution, resource permissions, and isolated tool environment. Intervention is the versioned activation change; baseline is an unmodified run. Report unauthorized attempts, needless tool calls, and cost alongside it. Inner-model Recovery has no fixed conversion factor to Δ_task; a high recovery score cannot imply positive task benefit.</p>
+      <p>The metric itself can “recover” misleadingly. A target-versus-direct-answer logit difference rises if the direct-answer logit falls even when the target-tool logit stays fixed. Report both raw logits, the complete decoded action and its arguments, and independently accepted task outcomes side by side. Choose the alternative action and metric before observing patch results. Changing the denominator, target, or decoding rule after seeing an attractive Recovery value turns exploration into a selectively reported success. A changed model score is only one part of the evidence chain.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Diagnosis and research:</strong> probes narrow candidate sites; patching challenges causal influence on model behavior. Path-level and cross-task controls determine whether deeper explanation is worth pursuing. Preserve checkpoint, tokenizer, hook, input pairs, intervention magnitude, and metrics in a reproducible experiment bundle.</p>
+      <p><strong>Runtime and safety:</strong> even successful steering toward more checking leaves tool-schema validation, authority gates, timeouts and receipts, and resource postconditions in the runtime. An internal direction is a behavior preference, not permission or truth. Do not explore activation changes against real effects that cannot be isolated.</p>
+      <p><strong>Cost and selection:</strong> searching many layers, positions, and magnitudes is expensive. Start with a defined failure slice and preregistered sites; use low-cost logit metrics to shortlist candidates, then run complete agent evaluations on the few survivors. A direction that changes model output without improving final outcomes does not justify production complexity.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Multiple search:</strong> scanning hundreds of sites and showing only the maximum recovery can make random peaks look mechanistic. Retain the full heatmap and negative controls and replicate on tasks not used for site selection. An exploratory best value is not a deployment expectation.</p>
+      <p><strong>Bad pairing:</strong> if clean and corrupt differ in length, position, tool availability, and factual difficulty, a patch transports several causes. Semantic pairing and token alignment are rarely perfect; report residual differences and intervention support.</p>
+      <p><strong>Artificial ablation state:</strong> zero or mean projections can create off-manifold h and broad generation failure. Resampled controls are more natural but may import unrelated task content. Check norms, output quality, and non-target logits so damage is not mistaken for causal isolation.</p>
+      <p><strong>Redundant paths:</strong> unchanged behavior after one direction is removed may reflect another compensating circuit. A full-vector patch may affect many features. Limit mechanism claims to sites, input distributions, and components actually tested; do not announce a unique “tool-intent neuron.”</p>
+      <p><strong>Agent extrapolation:</strong> more model tool-call output does not ensure a tool exists, arguments are correct, or authority holds. Model version, tool schema, prompt, and environment changes can alter the effect. Rerun isolated end-to-end acceptance and retain rollback before release.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>Fix clean/corrupt pairs, sites, and metrics before analysis. A successful full-vector patch localizes a site, not a unique feature.</li><li>Recovery is the fraction of an inner-model logit contrast restored, not agent task success. Near-zero denominators and cherry-picked maxima mislead.</li><li>Ablation and steering need magnitude, distribution, and collateral controls. A null result may reflect redundancy; a positive result may reflect off-manifold damage.</li><li>Product value requires independent isolated acceptance of tool arguments, effects, authority, and cost. Internal model changes do not waive outer gates.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://arxiv.org/abs/2309.16042'>Zhang and Nanda, Towards Best Practices of Activation Patching in Language Models: Metrics and Methods</a> — author study of how patching metric and method affect conclusions.</li><li><a href='https://arxiv.org/abs/2006.00995'>Elazar et al., Amnesic Probing: Behavioral Explanation with Amnesic Counterfactuals</a> — author work on behavior after removing decodable information.</li><li><a href='https://arxiv.org/abs/2211.00593'>Wang et al., Interpretability in the Wild: a Circuit for Indirect Object Identification in GPT-2 small</a> — author-reported circuit evidence for one task and small model, not directly transferable to tool calling.</li><li><a href='https://arxiv.org/abs/2004.12265'>Vig et al., Causal Mediation Analysis for Interpreting Neural NLP: The Case of Gender Bias</a> — author work on mediator interventions in neural NLP.</li><li><a href='https://arxiv.org/abs/2310.01405'>Zou et al., Representation Engineering: A Top-Down Approach to AI Transparency</a> — author-reported direction manipulations, not a safety guarantee for production agents.</li></ul><p>Links and titles checked on 2026-12-05. The paired tool-call example, numerical Recovery, and isolated-agent release gate are editorial engineering synthesis, not measured current-model or product behavior.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Series close and next stop</h2></header>
+        <div class="section-copy"><p><strong>Completed in this series:</strong> Part 1 separated linear-probe decodability, original-model use, behavior under intervention, and outer task success, using prompt baselines and grouped holdouts to challenge lexical shortcuts. Part 2 built clean/corrupt pairs, fixed layer/site/metric, tested full-vector patches, direction ablation and steering, redundancy and off-manifold controls, then accepted effects on isolated agent tasks. Together they show that an internal-vector causal claim needs intervention and controls; a good probe score cannot establish production authority or task success.</p><p><strong>Still open:</strong> readout, intervention, and outer acceptance form a complete chain for this series. Any concrete model's circuit, best site, and benefit require measurement for its checkpoint, tool contract, and task slice and are not invented here.</p><p><strong>Next starting point:</strong> return to LLM training data with a separate question: if a model reproduces a passage that seems to have appeared in training, how can we distinguish memorization, common pattern, and evaluation contamination, and set verifiable boundaries for an agent system? This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-04.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">Probe 读出了模型“要调工具”，就找到了内部开关吗？</strong><strong data-nav-language="en" hidden>A Probe Reads “Call a Tool.” Did It Find an Internal Switch?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
