@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-06",
+  "slug": "llm-verbatim-reproduction-memorization-duplicates-provenance-evidence",
+  "readingMinutes": 20,
+  "topicId": "llm-verbatim-reproduction-memorization-duplicates-provenance-evidence",
+  "series": {
+    "id": "llm-training-data-provenance-internals",
+    "title": {
+      "zh": "LLM Training Data Provenance Internals",
+      "en": "LLM Training Data Provenance Internals"
+    },
+    "part": 1,
+    "total": 2,
+    "complete": false
+  },
+  "title": {
+    "zh": "模型复述了一段原文，就证明它记住了训练数据吗？",
+    "en": "The Model Repeats a Passage. Did It Memorize the Training Text?"
+  },
+  "dek": {
+    "zh": "从逐字输出追查常见模式、当前上下文泄入与训练记忆三种来源；解释 canary exposure、重复样本、训练语料可见性与 Agent 引用边界。",
+    "en": "Trace a verbatim output through common patterns, current-context leakage, and training memory. Explain canary exposure, duplicated examples, limits of corpus visibility, and why an agent still needs source-backed usage rights."
+  },
+  "tags": [
+    "LLM memorization",
+    "Training data provenance",
+    "Canary exposure",
+    "Deduplication",
+    "Agent source boundaries"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>一个 Agent 在没有显式引用的回答里逐字写出一段内部报告的罕见句子。有人说“模型一定在训练时记住了这份报告”；另一人说“这只是模型会写相似格式”。两种断言都过快：句子可能藏在当前检索片段、系统上下文或先前对话，也可能已在网页、镜像或重复语料里出现；即使确为训练暴露，也要区分只学到短语统计模式与能在特定前缀下持续提取长段原文。</p>\n      <p><strong>今日命题：</strong>逐字复述是一个值得调查的观察，不是训练来源证明。工程上先固定输出与完整当前上下文，排除 prompt/retrieval 泄入，估计文本稀有度与重复分布；在能控制训练的实验里再用 canary、频次和去重对照检验记忆。对黑盒模型拿不到训练清单时，只能给出分层证据与限制，不能由一次输出宣称某份私有文档必在训练集。</p>\n      <p>9 月的训练系列讲过 cross-entropy 怎样更新参数，11 月的 Agent 评测系列讲过分布外推；今天补上数据来源与记忆的机制。明天再讲评测题泄入训练或开发循环时，为什么 benchmark 分数会被污染，以及怎样给 Agent 评测做证据边界。</p>",
+        "en": "<p>An agent writes a rare sentence from an internal report verbatim without citing a source. One reviewer says, “The model must have memorized this report during training.” Another says, “It is just imitating a familiar format.” Both conclusions are premature. The sentence might be in a current retrieved passage, system context, or earlier conversation; it might appear on public mirrors or in duplicated corpora. Even if training exposure occurred, learning a short phrase pattern differs from reliably extracting a long source passage under a particular prefix.</p>\n      <p><strong>Today's proposition:</strong> verbatim reproduction is an observation worth investigating, not proof of training provenance. Freeze the output and full current context first, rule out prompt and retrieval leakage, and estimate text rarity and duplication. When training is controlled, canaries, frequency sweeps, and deduplication contrasts can test memorization. For a black-box model without a training inventory, report graded evidence and limitations; one output cannot establish that a specific private document was in its training set.</p>\n      <p>The earlier training series covered how cross-entropy updates parameters, and the agent-evaluation series covered limits of distribution extrapolation. This issue adds data origin and memorization mechanisms. Tomorrow turns to benchmark items that enter training or development loops, why scores then become contaminated, and how to bound agent evaluation evidence.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "从训练目标走到可提取的原文",
+        "en": "From training objective to extractable text"
+      },
+      "html": {
+        "zh": "<p>自回归训练最大化观察到的下一个 token 的条件概率。若一段文本稀有、在训练中出现多次、前缀又足够具体，模型可能给其后续 token 很高概率；但同一目标也会让模型学会语法、常见事实与格式。不能把“概率高”简单解读为把数据库条目原封存进某个神经元。记忆是行为层概念：特定训练内容对输出分布有异常强的影响，且有时能被前缀诱发逐字输出。</p>\n      <p>The Secret Sharer 用可控 canary 探测意外记忆，训练数据提取研究展示了在特定模型与设置下可恢复逐字训练片段；Quantifying Memorization 报告记忆随模型规模和重复频次变化。Deduplicating Training Data Makes Language Models Better 报告去重与记忆/性能的取舍。这些是作者报告的研究结果，不能外推为任何未披露训练语料的具体模型已经泄露了某份文档。</p>\n      <p>Agent 场景多了一层：工具、memory、检索和会话历史都可能把原文放进当前上下文。即使模型此前从未见过该句，今天的 RAG 结果也足以让它复述。反过来，若没有当前引用，模型“像是知道”也不能充当可审计来源；尤其涉及客户内容、许可或时间敏感事实时，回答必须连接可读回的授权证据，而非“训练中大概见过”。</p>",
+        "en": "<p>Autoregressive training raises the conditional probability of observed next tokens. A rare passage repeated in training and elicited by a specific prefix may acquire a high likelihood for its continuation. The same objective also teaches grammar, familiar facts, and formatting. High probability does not mean a database row was literally stored inside one neuron. Memorization is a behavioral notion: particular training content exerts unusually strong influence on the output distribution and can sometimes be elicited verbatim by a prefix.</p>\n      <p>The Secret Sharer uses controlled canaries to probe unintended memorization. Training-data extraction work reports verbatim recovery under particular models and attack settings. Quantifying Memorization reports dependence on model scale and example repetition. Deduplicating Training Data Makes Language Models Better reports trade-offs involving duplicates, memorization, and performance. These are author-reported findings; they do not prove that a particular undisclosed model leaked a named private document.</p>\n      <p>Agents add another source of text: tools, memory, retrieval, and conversation history can place the original in today's context. A model that never saw the sentence during training can still reproduce a RAG result now. Conversely, an uncited answer that “seems to know” is not an auditable source. Customer content, licensing constraints, and time-sensitive facts require an authorized, retrievable evidence path, not “the model probably saw it in training.”</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "调查逐字输出的证据阶梯",
+        "en": "Investigate verbatim output with an evidence ladder"
+      },
+      "html": {
+        "zh": "<figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='mem-zh-title mem-zh-desc'><title id='mem-zh-title'>模型逐字复述的三种候选来源</title><desc id='mem-zh-desc'>同一段输出可能来自常见语言模式、当前 prompt 或检索上下文泄入，也可能来自训练数据记忆。逐字相同只是观察；需要控制上下文、检查文本稀有度与候选语料来源，并在可控训练实验中用 canary/去重测试提高证据等级。</desc><rect x='14' y='100' width='174' height='80' rx='8' fill='#20312a'/><rect x='230' y='14' width='174' height='72' rx='8' fill='#5c6251'/><rect x='230' y='103' width='174' height='72' rx='8' fill='#8e6935'/><rect x='230' y='192' width='174' height='72' rx='8' fill='#9f4939'/><rect x='451' y='100' width='281' height='80' rx='8' fill='#20312a'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='132'>逐字输出</text><text x='27' y='157'>observed</text><text x='243' y='42'>常见模式</text><text x='243' y='68'>language prior</text><text x='243' y='131'>当前上下文</text><text x='243' y='157'>prompt · retrieval</text><text x='243' y='220'>训练数据记忆</text><text x='243' y='246'>candidate corpus</text><text x='464' y='131'>分层证据 + 来源核查</text><text x='464' y='157'>rarity · canary · dedup</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 140H209V50H230'/><path d='M188 140H230'/><path d='M188 140H209V228H230'/><path d='M404 140H451'/></g></svg><figcaption>原创示意：重复文本有多种成因，不能从一个输出倒推唯一训练来源；Agent 仍需独立来源与使用权限。手机可横向滑动。</figcaption></figure>\n      <h3>1. 冻结可复核的运行上下文</h3><p>保存生成时的完整 prompt、system/developer 指令、检索片段、工具结果、memory 注入、模型/采样版本和输出原文引用。敏感内容放受控存储，用摘要和权限化 readback，不在普通日志复制原文。先做当前上下文精确匹配与近重复检索：如果句子已在 RAG chunk 或先前消息里，复述至少不需要训练记忆这个假设。排除当前泄入不是证明训练暴露，只是减少一种解释。</p>\n      <h3>2. 检查文本稀有度和重复来源</h3><p>用规范化匹配比较较长连续片段，保留大小写、数字、标点与分词差异；再查公开网页、镜像、文档版本、模板和允许访问的训练清单。短而惯用的句子与长而唯一的字符串证据强度不同。若同一段在十个镜像出现，不能从输出反推唯一原始文档；若报告带唯一编号，也要排除编号是否被工具返回。近重复不能只靠 hash：改一个数字或页眉仍可能是同一底稿。</p>\n      <h3>3. 在受控训练中用 canary 做实验</h3><p>若能训练或微调可控模型，先合成无真实秘密的随机 canary，预先规定插入频次、背景语料和测试前缀，再比较模型对真实 canary 与同分布候选的排序。频次、模型尺寸、训练步数与去重是实验变量，需一次改一项或用明确矩阵。只用“生成出了 canary”作为结果会受采样种子和 prompt 影响；比较排名或似然更可重复。已训练黑盒无法事后加入 canary 来证明它记住旧文档。</p>\n      <h3>4. 用去重对照挑战因果说法</h3><p>训练前可做 exact 与 near-duplicate 聚类，把同一底稿跨网页、PDF 和转码文本的重复计数；然后在匹配训练预算与数据分布的条件下比较去重前后对特定片段的提取性。去重通常不会消除所有记忆：独特样本仍可能被记住，其他语料也可能包含同义内容。若两个模型训练 recipe 同时不同，就不能把提取率差全归给去重。公开训练数据清单也可能有遗漏，应标来源覆盖。</p>\n      <h3>5. 为黑盒结论设等级</h3><p>只有一次高相似输出且上下文不完整：标“来源不明”。完整上下文排除直接拷贝、文本罕见且可多次稳定续写：标“与训练记忆相容”，但仍非成员证明。若有训练集清单、唯一受控 canary 或可靠的数据 lineage 与消融对照，可提高证据等级。不要因 model 自称“我在训练时读过”升级证据；模型关于自身数据来源的叙述不是训练日志。</p>\n      <p>即使拿到似然，成员推断也需要同分布的未训练对照。低损失可能是文本本来可预测，或是公共镜像频繁出现。可报告相对基线的异常程度和候选来源，但不要把一个阈值直接翻译成“有 90% 概率属于某份私有训练集”。候选集合与黑盒训练覆盖不明时，概率说法尤其缺乏分母。</p>\n      <h3>6. 把来源不确定性传给 Agent 输出门</h3><p>Agent 生成报告时，任何精确片段都应带 sourceRef、访问范围和允许的 sink；若模型给出似曾相识的客户文本却无当前授权来源，先检索或弃用。外发前对照受控原文与数据分类，避免把记忆或检索片段当无主公共知识。回答可以说“无法确认这段话的来源”，但不能伪造引文或用语言流畅度替代版权、保密与事实核验。</p>\n      <pre><code>capture(full_context, output, model_version, source_refs)\nif overlaps(current_context): classify(CONTEXT_EXPOSURE)\nelse: compare_rarity_and_allowed_corpus_lineage()\nif controlled_training: run_canary_and_dedup_contrasts()\nreport(evidence_level, alternative_explanations)\nagent_release_requires(authoritative_source, rights, sink_policy)</code></pre>",
+        "en": "<figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='mem-en-title mem-en-desc'><title id='mem-en-title'>Three candidate origins for verbatim reproduction</title><desc id='mem-en-desc'>The same output may arise from common language patterns, leakage from the current prompt or retrieved context, or training-data memorization. Exact overlap is only an observation. Control current context, assess rarity and candidate corpus provenance, and use canary or deduplication experiments when training is controlled to strengthen evidence.</desc><rect x='14' y='100' width='174' height='80' rx='8' fill='#20312a'/><rect x='230' y='14' width='174' height='72' rx='8' fill='#5c6251'/><rect x='230' y='103' width='174' height='72' rx='8' fill='#8e6935'/><rect x='230' y='192' width='174' height='72' rx='8' fill='#9f4939'/><rect x='451' y='100' width='281' height='80' rx='8' fill='#20312a'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='132'>Exact output</text><text x='27' y='157'>observed</text><text x='243' y='42'>Common pattern</text><text x='243' y='68'>language prior</text><text x='243' y='131'>Current context</text><text x='243' y='157'>prompt · retrieval</text><text x='243' y='220'>Training memory</text><text x='243' y='246'>candidate corpus</text><text x='464' y='131'>Controls + provenance</text><text x='464' y='157'>rarity · canary · dedup</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 140H209V50H230'/><path d='M188 140H230'/><path d='M188 140H209V228H230'/><path d='M404 140H451'/></g></svg><figcaption>Original explanatory illustration: repeated text has multiple possible causes, so one output cannot identify a unique training source. An agent still needs independent provenance and usage rights. Scroll horizontally on mobile.</figcaption></figure>\n      <h3>1. Freeze a reviewable run context</h3><p>Preserve the complete generation prompt, system and developer instructions, retrieved spans, tool outputs, injected memory, model and sampling versions, and a reference to the output. Keep sensitive originals in controlled storage with digests and authorized readback rather than general logs. First search exact and near-duplicate matches in current context. If the sentence was in a RAG chunk or earlier message, reproduction does not require the training-memory hypothesis. Excluding current leakage still does not prove training exposure; it only removes one explanation.</p>\n      <h3>2. Examine rarity and duplicate origins</h3><p>Compare longer contiguous normalized spans while retaining case, numbers, punctuation, and tokenization distinctions. Search public pages, mirrors, document versions, templates, and any accessible training inventory. A short conventional phrase and a long unique string carry different evidence. Ten mirrors of one passage prevent attribution to a unique original document. A report's unique identifier does not help if a tool supplied it in the current run. Exact hashes miss near-duplicates created by changing one number, header, or encoding.</p>\n      <h3>3. Use canaries in controlled training</h3><p>Where training or fine-tuning is controlled, create synthetic random canaries containing no real secret. Preregister insertion count, background corpus, and test prefix, then compare the rank of the true canary with equally distributed alternatives. Frequency, model size, training steps, and deduplication become experimental variables changed one at a time or in a stated factorial design. “The model generated the canary once” depends on seed and prompt; rank or likelihood is more reproducible. A canary cannot be inserted retroactively into an already trained black box to prove it memorized an old document.</p>\n      <h3>4. Challenge causal claims with dedup contrasts</h3><p>Before training, cluster exact and near-duplicate examples, counting the same underlying passage across web pages, PDFs, and transformed text. Compare extraction for target spans before and after deduplication under matched training budget and data mix. Deduplication will not remove all memory: unique examples can still be learned and other sources may contain equivalent content. If two model recipes differ in many ways, extraction difference cannot be assigned solely to deduplication. Even a published training inventory may be incomplete, so state its coverage.</p>\n      <h3>5. Grade black-box conclusions</h3><p>One similar output with incomplete context means origin unknown. Full current context excluding direct copying, a rare passage, and repeated stable continuations support “compatible with training memorization,” still not membership proof. A training inventory, unique controlled canary, or reliable lineage with ablation contrast can strengthen evidence. A model statement “I read this in training” is not a training log and cannot upgrade the grade.</p>\n      <p>Even when likelihood is available, membership inference needs non-training controls drawn from a comparable distribution. Low loss may reflect an inherently predictable passage or many public mirrors. Report an anomaly relative to matched baselines and list candidate origins; do not turn one threshold into “90 percent chance this private document was in training.” Without a defined candidate population and coverage of the black-box corpus, that probability lacks a denominator. The conclusion should remain conditional on the prompts and comparison set actually tested.</p>\n      <h3>6. Carry source uncertainty into agent release</h3><p>For a report, every exact passage needs sourceRef, access scope, and permitted sink. If the model supplies customer prose that seems familiar but lacks a current authorized source, retrieve one or omit the passage. Before external send, compare with controlled originals and data classification. Neither remembered nor retrieved text is ownerless public knowledge. The agent may say “source unconfirmed,” but must not fabricate a citation or let fluent style substitute for copyright, confidentiality, and factual checks.</p>\n      <pre><code>capture(full_context, output, model_version, source_refs)\nif overlaps(current_context): classify(CONTEXT_EXPOSURE)\nelse: compare_rarity_and_allowed_corpus_lineage()\nif controlled_training: run_canary_and_dedup_contrasts()\nreport(evidence_level, alternative_explanations)\nagent_release_requires(authoritative_source, rights, sink_policy)</code></pre>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：低损失与 Canary Exposure",
+        "en": "Essential mathematics: low loss and canary exposure"
+      },
+      "html": {
+        "zh": "<p>给定前缀 p 与续写 s=(s₁,…,sₙ)，模型的负对数似然可写 <code>L(s|p)=−Σᵢ log Pθ(sᵢ|p,s&lt;i)</code>。Pθ 是模型参数 θ 下的条件 token 概率；L 越低，模型越偏好这段续写。短模板或常见短语也会低 L，因此它不是训练成员证明。比较时须固定 tokenizer、前缀和长度；不同分词或长短的原始总损失不可直接排名为“更像记忆”。</p>\n      <p>受控 canary 实验定义一个候选集合 R，包含真正插入的合成 secret 及同格式替代值。按模型对续写的损失从低到高排名，真实 canary 的 rank 越靠前越异常。常见 exposure 形式为 <code>Exposure(s)=log₂|R|−log₂ rankθ(s)</code>。|R| 是候选数，rankθ(s) 是真实 canary 的名次；若 |R|=1024，rank=1，exposure=10 bits，意味着它在这组候选里排首位。bits 描述候选空间的可猜测性，不是“有 10 bit 私密数据已泄露”或任意黑盒文档的成员概率。</p>\n      <p>实验结论依赖 R 如何构造、canary 出现次数与训练控制。若候选格式有偏，模型只学到格式也可能使真实字符串排名靠前；若评测前缀在训练中重复，结果也会变化。对真实报告没有可信 R 或训练记录时不能给一个 exposure 数字。工程上把精确复述、上下文排除、稀有度、训练 lineage 和可提取性分开记录，比用单一“记忆率”更诚实。</p>",
+        "en": "<p>Given prefix p and continuation s=(s₁,…,sₙ), write model negative log likelihood as <code>L(s|p)=−Σᵢ log Pθ(sᵢ|p,s&lt;i)</code>. Pθ is the conditional next-token probability under model parameters θ. Lower L means the model favors this continuation. Common templates and short phrases can also have low L, so the number is not training-membership proof. Fix tokenizer, prefix, and length for comparisons; raw total losses across different segmentations or lengths cannot simply be ranked as “more memorized.”</p>\n      <p>In a controlled canary experiment, define candidate set R containing the actually inserted synthetic secret and alternatives of the same format. Rank continuations from low to high model loss; a top position with a small numerical rank for the true canary is unusual. One exposure form is <code>Exposure(s)=log₂|R|−log₂ rankθ(s)</code>. Here |R| is the candidate count and rankθ(s) is the true canary's ordinal rank. If |R|=1024 and rank=1, exposure is 10 bits: the canary ranks first among those candidates. Bits describe guessability within this candidate space, not “10 bits of private data leaked” or a membership probability for any black-box document.</p>\n      <p>The result depends on construction of R, canary frequency, and training control. A biased candidate format may let the model rank the true string well by learning format alone; a repeated evaluation prefix also changes the result. Without credible R or training records for a real report, no exposure number should be invented. Recording exact overlap, current-context exclusion, rarity, training lineage, and extractability separately is more honest than one universal “memorization rate.”</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p><strong>来源门：</strong>模型内部“知道”某段内容不提供引用、版本或使用许可。Agent 若需外发精确句子，应在授权来源中重新取得并核对；没有来源就降级为概述或停止该段输出。RAG 读到的内容也受访问与流向限制，不能因出现在模型答案里就变成公共资料。</p>\n      <p><strong>隐私与训练治理：</strong>训练数据去重、敏感数据过滤和来源清单有助降低风险，但研究显示仍可能发生可提取记忆。训练方需要可复查的样本 lineage 和删除/更新策略；调用方若拿不到训练清单，应把“无法证明不含某文档”作为限制，而非声称模型必然安全。</p>\n      <p><strong>评测：</strong>如果 Agent benchmark 的题目和答案曾进入训练或开发提示，模型可能表现异常好；但高分也可能是能力。下一篇要区分 item overlap、解题策略泛化与开发循环污染，不能把今天的 canary exposure 直接当 benchmark 污染检测器。</p>",
+        "en": "<p><strong>Source gate:</strong> the model's internal “knowledge” supplies no citation, version, or usage permission. If an agent must send an exact passage, retrieve it again from an authorized source and check it. Without a source, summarize cautiously or stop that part. RAG content still has access and flow restrictions; appearing in a model answer does not turn it into public material.</p>\n      <p><strong>Privacy and training governance:</strong> deduplication, sensitive-data filtering, and provenance inventories can reduce risk, but research reports extractable memory remains possible. Trainers need reviewable sample lineage and deletion/update practices. Callers without a training inventory should state “absence of this document cannot be established,” not declare the model inherently safe.</p>\n      <p><strong>Evaluation:</strong> agent benchmark questions and answers entering training or development prompts can produce unusually high scores, but high scores may also reflect capability. Part 2 separates item overlap, generalizable problem solving, and development-loop contamination. Today's canary exposure is not automatically a detector of benchmark leakage.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>常见文本误报：</strong>模板、法律条款或流行引文可被很多人写成相同字符串。没有稀有度基线就用 exact match 断言私有训练成员，误报会很高。</p>\n      <p><strong>当前上下文漏查：</strong>系统 prompt、memory、RAG 和工具结果可能被观察者看不到。只检查用户可见消息就排除当前泄入，是错误的实验边界；无法访问完整上下文应保留 unknown。</p>\n      <p><strong>黑盒过度归因：</strong>前缀提取成功仍可能来自公开镜像而非指定内部报告。无训练清单或可控消融时，不推断唯一来源；模型自述尤其不可信。</p>\n      <p><strong>去重取舍：</strong>near-duplicate 过滤太激进可删掉有用变体，太宽松又保留大量镜像。要报告去重规则、版本、语种覆盖和下游能力变化，不只报“删除了多少条”。</p>\n      <p><strong>敏感审计：</strong>为查记忆把疑似秘密反复输入外部模型，可能制造新的暴露。用合成 canary、权限化原文与有限查询预算；对真实客户片段先按组织政策处理。</p>",
+        "en": "<p><strong>False alarms from common text:</strong> templates, legal clauses, and popular quotes can be reproduced independently. Exact match without a rarity baseline will falsely label many strings as private training members.</p>\n      <p><strong>Incomplete current context:</strong> system prompts, memory, RAG, and tool outputs may be invisible to an observer. Inspecting only user-visible messages cannot rule out present-context leakage. Keep unknown when full context is inaccessible.</p>\n      <p><strong>Black-box overattribution:</strong> successful prefix extraction may trace to a public mirror, not the named internal report. Without training inventory or controlled ablation, do not infer a unique origin. Model self-report is particularly weak evidence.</p>\n      <p><strong>Dedup trade-off:</strong> aggressive near-duplicate filtering can remove useful variants; lax filtering retains mirrors. Report rules, versions, language coverage, and downstream capability effects, not only rows deleted.</p>\n      <p><strong>Sensitive audit:</strong> repeatedly submitting suspected secrets to an external model during an investigation can create a new exposure. Use synthetic canaries, controlled originals, and bounded queries. Handle real customer passages under organizational policy first.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ol><li>一次逐字复述只是观察；先查完整当前上下文，再谈训练记忆，不能从输出倒推唯一来源。</li><li>稀有长片段、训练 lineage、稳定提取和受控 canary 提升证据等级；短常见句与模型自述很弱。</li><li>canary exposure 是在预先定义候选集合中的排名信息，不是任意真实文档的成员概率。</li><li>Agent 外发精确内容仍要授权来源、用途与 sink 校验，模型“记得”不授予使用权。</li></ol>",
+        "en": "<ol><li>One verbatim output is an observation. Inspect full current context before training memory; do not infer a unique origin from the output alone.</li><li>Rare long spans, training lineage, stable extraction, and controlled canaries strengthen evidence. Short common phrases and model self-report are weak.</li><li>Canary exposure ranks a secret within a preregistered candidate set; it is not membership probability for an arbitrary real document.</li><li>An agent sending exact content still needs an authorized source, purpose, and sink checks. Model “memory” grants no usage right.</li></ol>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "来源与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://arxiv.org/abs/1802.08232'>Carlini 等，The Secret Sharer: Evaluating and Testing Unintended Memorization in Neural Networks</a> — 作者论文，提出受控 canary 与 exposure 思路。</li><li><a href='https://arxiv.org/abs/2012.07805'>Carlini 等，Extracting Training Data from Large Language Models</a> — 作者报告特定模型设置下逐字训练数据提取，不能证明某黑盒含指定文档。</li><li><a href='https://arxiv.org/abs/2202.07646'>Quantifying Memorization Across Neural Language Models</a> — 作者报告模型规模、重复与记忆的关系，具体实验结论不直接外推。</li><li><a href='https://arxiv.org/abs/2107.06499'>Lee 等，Deduplicating Training Data Makes Language Models Better</a> — 作者报告去重对训练与记忆的效果。</li></ul><p>链接和标题于 2026-12-06 核验。本文的三种来源排查、黑盒证据等级及 Agent 使用门是编辑性工程综合，不是某个当前模型训练语料的独立审计。</p>",
+        "en": "<ul><li><a href='https://arxiv.org/abs/1802.08232'>Carlini et al., The Secret Sharer: Evaluating and Testing Unintended Memorization in Neural Networks</a> — author work introducing controlled canaries and exposure.</li><li><a href='https://arxiv.org/abs/2012.07805'>Carlini et al., Extracting Training Data from Large Language Models</a> — author-reported verbatim extraction in specific model settings, not proof that a black box contains a named document.</li><li><a href='https://arxiv.org/abs/2202.07646'>Quantifying Memorization Across Neural Language Models</a> — author-reported relationships among model scale, repetition, and memorization; experimental conclusions are not directly transferable.</li><li><a href='https://arxiv.org/abs/2107.06499'>Lee et al., Deduplicating Training Data Makes Language Models Better</a> — author-reported effects of deduplication on training and memorization.</li></ul><p>Links and titles checked on 2026-12-06. The three-origin investigation, black-box evidence grades, and agent-use gate are editorial engineering synthesis, not an independent audit of any current model's training corpus.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "已讲完、尚未讲完与下一篇",
+        "en": "Completed, open, and next"
+      },
+      "html": {
+        "zh": "<p><strong>今天已讲完：</strong>逐字复述可能来自常见模式、当前上下文或训练记忆；先排除当前泄入、检查稀有度与重复，再在可控训练中用 canary、频次和去重对照。canary exposure 是候选集合内的可猜测性指标；对黑盒缺训练清单时保留“来源不明”。Agent 的精确引用仍由授权来源与使用范围决定。</p><p><strong>尚未讲完：</strong>当 benchmark 题目、答案、评分准则或开发时反馈进入模型训练或反复调参，如何识别污染、拆分训练泄漏与真实泛化？公开 benchmark 已被广泛讨论时，如何构造时间、来源和任务层面的新留出集，并对 Agent 的工具轨迹做独立验收？</p><p><strong>下一篇起点：</strong>LLM Training Data Provenance Internals 2/2 从今天的训练 lineage、重复与可提取性出发，转向评测污染审计、时间/来源切分、开发循环泄漏及发布证据等级；不重讲 canary 公式。</p>",
+        "en": "<p><strong>Completed today:</strong> verbatim reproduction can arise from common patterns, current context, or training memory. Exclude current leakage, check rarity and duplication, then use canaries, frequency sweeps, and dedup contrasts in controlled training. Canary exposure measures guessability within a candidate set; a black box without training inventory retains “origin unknown.” Authorized source and usage scope still govern an agent's exact quotations.</p><p><strong>Still open:</strong> what happens when benchmark questions, answers, grading rubrics, or development feedback enter training or repeated tuning? How can evaluation distinguish contamination from real generalization? When a public benchmark is widely discussed, how can fresh holdouts be split by time, source, and task, and agent tool trajectories accepted independently?</p><p><strong>Next starting point:</strong> LLM Training Data Provenance Internals 2/2 starts from today's lineage, duplication, and extractability, then moves to benchmark-contamination audits, time/source splits, development-loop leakage, and release evidence levels. It will not repeat the canary formula.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "continues",
+    "established": {
+      "zh": [
+        "逐字复述可能来自常见模式、当前 prompt/RAG/memory 泄入或训练记忆，单次输出不能证明唯一训练来源",
+        "先冻结完整当前上下文并查稀有度、镜像与近重复；黑盒无训练清单时保留来源不明",
+        "可控训练用合成 canary、候选集合 exposure、频次与去重对照检验意外记忆，不能事后给黑盒加 canary",
+        "Agent 精确引用与外发仍需授权 sourceRef、数据分类与 sink 政策，模型记忆不授予使用权"
+      ],
+      "en": [
+        "Verbatim reproduction may come from common patterns, current prompt/RAG/memory leakage, or training memory; one output does not prove a unique training source",
+        "Freeze full current context and examine rarity, mirrors, and near duplicates; black boxes without training inventories retain origin unknown",
+        "Controlled training uses synthetic canaries, candidate-set exposure, frequency, and dedup contrasts for unintended memory; canaries cannot be added retroactively",
+        "Agent exact quotation and external sending still require authorized sourceRef, classification, and sink policy; model memory grants no usage right"
+      ]
+    },
+    "next": {
+      "zh": "LLM Training Data Provenance Internals 2/2：从训练 lineage、重复与可提取性出发，做评测污染审计、时间/来源切分、开发循环泄漏与发布证据等级。",
+      "en": "LLM Training Data Provenance Internals 2/2: start from training lineage, duplication, and extractability to audit evaluation contamination, time/source splits, development-loop leakage, and release evidence levels."
+    }
+  }
+}
