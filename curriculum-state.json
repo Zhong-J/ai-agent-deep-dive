@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-06",
-  "latestIssueDate": "2026-12-06",
+  "generatedAt": "2026-12-07",
+  "latestIssueDate": "2026-12-07",
   "completedTopics": [
+    "llm-agent-benchmark-contamination-training-runtime-adaptive-holdouts",
     "llm-activation-patching-ablation-steering-causal-evaluation-agent-gates",
     "agent-delegation-cross-hop-revocation-conflicting-approvals-partial-completion",
     "agent-observation-conditional-commit-revocation-retry-race-testing",
@@ -36,6 +37,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "llm-training-data-provenance-internals",
     "llm-representation-causality-internals",
     "agent-delegation-authority-internals",
     "agent-observation-freshness-internals",
@@ -70,6 +72,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-07",
+      "topicId": "llm-agent-benchmark-contamination-training-runtime-adaptive-holdouts",
+      "seriesId": "llm-training-data-provenance-internals",
+      "part": 2,
+      "complete": true
+    },
     {
       "date": "2026-12-06",
       "topicId": "llm-verbatim-reproduction-memorization-duplicates-provenance-evidence",
@@ -652,26 +661,5 @@
       "complete": false
     }
   ],
-  "pendingSeries": {
-    "id": "llm-training-data-provenance-internals",
-    "nextPart": 2,
-    "established": {
-      "zh": [
-        "逐字复述可能来自常见模式、当前 prompt/RAG/memory 泄入或训练记忆，单次输出不能证明唯一训练来源",
-        "先冻结完整当前上下文并查稀有度、镜像与近重复；黑盒无训练清单时保留来源不明",
-        "可控训练用合成 canary、候选集合 exposure、频次与去重对照检验意外记忆，不能事后给黑盒加 canary",
-        "Agent 精确引用与外发仍需授权 sourceRef、数据分类与 sink 政策，模型记忆不授予使用权"
-      ],
-      "en": [
-        "Verbatim reproduction may come from common patterns, current prompt/RAG/memory leakage, or training memory; one output does not prove a unique training source",
-        "Freeze full current context and examine rarity, mirrors, and near duplicates; black boxes without training inventories retain origin unknown",
-        "Controlled training uses synthetic canaries, candidate-set exposure, frequency, and dedup contrasts for unintended memory; canaries cannot be added retroactively",
-        "Agent exact quotation and external sending still require authorized sourceRef, classification, and sink policy; model memory grants no usage right"
-      ]
-    },
-    "next": {
-      "zh": "LLM Training Data Provenance Internals 2/2：从训练 lineage、重复与可提取性出发，做评测污染审计、时间/来源切分、开发循环泄漏与发布证据等级。",
-      "en": "LLM Training Data Provenance Internals 2/2: start from training lineage, duplication, and extractability to audit evaluation contamination, time/source splits, development-loop leakage, and release evidence levels."
-    }
-  }
+  "pendingSeries": null
 }

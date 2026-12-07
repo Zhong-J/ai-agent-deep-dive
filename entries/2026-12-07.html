@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>Agent 在 Benchmark 上满分，是真会做还是题目泄漏了？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">LLM Training Data Provenance Internals · 第 2/2 篇</p>
+      <h1>Agent 在 Benchmark 上满分，是真会做还是题目泄漏了？</h1>
+      <p class="dek">从训练 lineage 延伸到评测污染：逐项审计训练重叠、运行时答案可达性与开发循环反馈；用时间/来源切分、封存 holdout、变体任务和资源侧效果建立可外推的证据等级。</p>
+      <div class="issue-meta"><span>2026-12-07</span><span>约 20 分钟</span><span>Benchmark contamination / Adaptive overfitting / Agent evaluation / Fresh holdouts / Data provenance</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>一个 Agent 在公开代码修复 benchmark 上拿到很高分。它能说出已知 issue 的修复位置，提交的 patch 看似正确。团队准备把分数当作“能处理新客户仓库”的证明。但 benchmark 的 issue、答案 patch 和讨论可能出现在模型预训练或微调语料；运行时搜索工具也可能直接检索到公开解答；团队还可能在同一套题上反复调整 prompt 和工具路由。三条路径都能抬高分数，却对应不同机制与修复办法。</p>
+      <p><strong>今日命题：</strong>评测污染不是一个二元标签。训练权重见过题/答案、运行时环境把解答放进 context、开发者反复看同一 holdout 的反馈，是三种不同的泄漏。要给 Agent 能力下结论，需冻结任务与工具环境，审计可见语料和访问路径，隔离解答，建立按时间、来源和任务家族切分的新留出集，并以真实资源效果而非只看最终文字验收。高分可以是真能力，也可能包含记忆；没有来源证据时不能替二者武断归因。</p>
+      <p>昨天解释了逐字复述为何不证明唯一训练来源，以及 canary exposure 只适用于受控候选集合。今天完成 LLM Training Data Provenance Internals 2/2：从数据 lineage 走到 benchmark 与开发循环，不重讲 canary 公式。11 月 14 日讲过分布偏移下离线分数不能直接外推；这里单独处理评测题进入系统本身的污染。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>把训练污染与开发泄漏分开</h2></header>
+        <div class="section-copy"><p>训练污染发生在题目、答案或近重复进入模型参数更新，模型可凭既见样本表现得像会泛化。运行时泄漏不需要权重变化：搜索索引、仓库历史、RAG、memory 或工具 fixture 包含解答，Agent 可能合法调用工具却只是找到了 benchmark 的参考 patch。开发泄漏更隐蔽：每次评测反馈都会影响下一版 prompt、模型选择、工具说明与停止规则；holdout 越被重复看，越像训练集。</p>
+      <p>Proving Test Set Contamination in Black Box Language Models 提出针对特定黑盒设置的统计检测思路，是作者方法而非任意模型的污染认证。LiveCodeBench 用持续新题减轻已公开代码题暴露风险，作者报告其基准特性；“新题”也不能防止运行时检索解答或反复调参。SWE-bench 将真实仓库 issue 用于任务评估，提醒我们 Agent 的单位不只是回答字符串，还包括版本化仓库、测试和 patch 效果。自适应数据分析研究则说明重复使用 holdout 并按反馈选择方案会损害泛化估计。</p>
+      <p>因此，单项题目的“模型会不会背”与整套评测“分数还能不能外推”不是同一问题。前者可能用训练数据清单、前缀续写或匹配基线调查；后者还必须审计 Agent 的工具可达性、团队开发历史和资源侧验收。即使逐题 exact overlap 为零，也不能排除解答文档、转码近重复或开发循环过拟合。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>把 Benchmark 当成受控测量系统</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='leak-zh-title leak-zh-desc'><title id='leak-zh-title'>Agent 评测题泄漏的三条路径</title><desc id='leak-zh-desc'>评测题或答案可进入模型训练权重、运行时 prompt/检索工具，或反复开发调参和公开榜单反馈；三条路径都可能抬高观察分数，但需要不同证据。封存任务与评分器、隔离解答文件、记录访问和用资源侧 outcome 验收可缩小泄漏。</desc><rect x='14' y='100' width='174' height='80' rx='8' fill='#20312a'/><rect x='230' y='14' width='174' height='72' rx='8' fill='#9f4939'/><rect x='230' y='103' width='174' height='72' rx='8' fill='#8e6935'/><rect x='230' y='192' width='174' height='72' rx='8' fill='#5c6251'/><rect x='451' y='100' width='281' height='80' rx='8' fill='#20312a'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='132'>封存评测题</text><text x='27' y='157'>task · grader</text><text x='243' y='42'>训练权重</text><text x='243' y='68'>pretrain · finetune</text><text x='243' y='131'>运行时上下文</text><text x='243' y='157'>prompt · retrieval</text><text x='243' y='220'>开发反馈</text><text x='243' y='246'>leaderboard · tuning</text><text x='464' y='131'>观察分数 / 效果</text><text x='464' y='157'>leakage audit</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 140H209V50H230'/><path d='M188 140H230'/><path d='M188 140H209V228H230'/><path d='M404 140H451'/></g></svg><figcaption>原创示意：训练污染、运行时答案泄漏和开发循环过拟合不应混称；新题与独立效果验收提高证据等级，但不能证明绝对无污染。手机可横向滑动。</figcaption></figure>
+      <h3>1. 冻结完整评测单元与访问边界</h3><p>每个任务保存题目 ID、公开/封存时间、源仓库和 commit、允许工具、初始状态、权限、隐藏评分器版本、目标资源效果与可接受解集合。模型 checkpoint、训练截止信息、后训练阶段、Agent prompt、工具索引和 memory 版本另行记录。只锁住题面而让搜索工具访问答案文件，不叫封存评测。评分器和答案应与 Agent 可见工作区隔离；工具 trace 记录其实际读取的文件和 URL。</p>
+      <h3>2. 审计三类可达路径</h3><p>对训练语料可见部分做 exact、n-gram 与 near-duplicate 检查，比较题面、标准答案、issue 讨论和解答 patch；按原始来源聚类，避免镜像被误计为独立题。对运行时索引做同样扫描，并用访问日志核对 Agent 是否真的读到答案。对开发过程保存每次公开/私有榜单查询、prompt 修改、模型选择和人工分析记录。黑盒训练语料不可见时，结果是“训练重叠未证实/未排除”，不能把没有命中当零污染。</p>
+      <h3>3. 构造新留出集，但不神化时间戳</h3><p>优先使用可核验地晚于冻结模型与 Agent 版本的新任务，并按来源仓库、客户、模板和题目家族分组切分。任务创建后到评测前，解答不应进入允许检索索引或开发反馈；训练方若有后续微调、蒸馏或数据更新，所谓“晚于预训练”不够。时间切分也可能改变难度，需匹配任务类型、复杂度与可用工具，并报告与旧集的差异。</p>
+      <h3>4. 用变体任务挑战背答案假说</h3><p>在隔离环境将实体名、数据版本、仓库路径或工具 observation 作语义保持但答案需重算的变化。真正按当前证据解决任务的 Agent 应随变体调整工具查询与 patch；背了旧 issue 答案的系统可能重复旧修复。变体必须由独立标注确认同难度且有可验收结果，不能改坏题目再用下降分数指控污染。多种变化方向和未变化对照一起报告。</p>
+      <h3>5. 以资源效果而非参考文字验收</h3><p>代码任务检查 patch 是否应用在指定 commit、测试是否通过、是否引入回归；浏览器任务检查真实状态变化，数据任务核对源侧记录。Agent 轨迹保存读过什么、调用了什么、资源最终怎样。只做文本相似评分可能奖励复制公开解答，也可能惩罚有效的不同实现。评分器本身要封存并版本化，避免在开发中被反向拟合。</p>
+      <h3>6. 写分层发布结论</h3><p>已证实的训练重叠单列，运行时答案可达单列，开发 holdout 被使用次数单列；对无法审计的黑盒部分明确 unknown。报告旧公开集、新时间/来源留出集、变体集和真实任务样本各自分数及覆盖。若只在公开题高分，新题或变体明显下降，标外推风险，不能自动断言唯一原因是训练污染。发布门依据独立任务效果、工具安全和失败切片，而非一个总榜名次。</p>
+      <pre><code>freeze(task, source, timestamp, tools, grader, expected_effect)
+audit_overlap(training_visible, runtime_index, development_feedback)
+holdout = split_by_time_source_and_task_family(tasks)
+variants = independently_validate_counterfactual_tasks(holdout)
+run_agent_without_solution_access(holdout, variants)
+report_scores_by_evidence_level_and_resource_effect()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：观察分数混合了什么</h2></header>
+        <div class="section-copy"><p>设 E 是评测题集合，T_visible 是可见训练语料，<code>OverlapExact=|E∩T_visible|/|E|</code> 只统计精确命中的题目比例。|E| 是评测题数；交集要按规范化题目 ID 或内容匹配。它不能覆盖变换后的题目、解答讨论、不可见训练语料、运行时检索或开发反馈。near-duplicate 阈值可提高召回，也会引入误报，需抽样人工核验。一个“0% exact overlap”只是已查语料和规则下的结果。</p>
+      <p>观察分数可概念化为 <code>S_obs=π·S_exposed+(1−π)·S_unexposed</code>：π 是因任一泄漏路径已暴露的任务占比，S_exposed 是暴露任务的成功率，S_unexposed 是未暴露任务的成功率。若 π=0.10、前者 100%、后者 60%，总体也有 64%。这只是分解，不是从一个 64% 分数能反推出 π。曝光状态本身可能未知，暴露与任务难度相关，S_exposed 与 S_unexposed 也不代表同一任务的因果反事实。工程上要分别报告可核验分层与置信限制。</p>
+      <p>反复调 prompt 还会使 holdout 变成选择目标。假设试了 100 个路由方案，只公布最高分，即便每个方案真实能力相同，有限样本的随机波动也可能让最高分偏乐观。测试集用来选方案后就不再是独立终检；应另留密封集或新任务，并锁定模型、Agent、工具与评分器版本。变体集分数下降也非污染证明，须考虑难度变化。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>模型选择：</strong>采购或切换模型时不要只比较同一公开榜单。要求训练/后训练数据透明度、同条件的新任务表现、运行时检索配置与工具效果证据；不透明处标 unknown。模型可能是真的会解决常见问题，也可能受泄漏帮助，外层环境评测可缩小不确定性。</p>
+      <p><strong>评测平台：</strong>把 task bundle、解决方案、grader、工具索引和开发反馈分开权限管理。每次 benchmark 访问留痕，达到预设查询预算后换新 holdout。若 Agent 本来允许搜索公开文档，评测需要明确哪些文档是合法任务资料、哪些是泄漏的标准解答。</p>
+      <p><strong>安全与来源：</strong>即便最终 patch 正确，若 Agent 从禁止访问的答案文件复制，任务合同仍失败。外发内容仍受客户权限与 sink 限制；benchmark 表现不能替资源侧授权或来源链证明。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>只查精确重复：</strong>题面改名、issue 翻译、代码路径移动或答案混在讨论里，都可绕过 exact hash。近重复需要语义/代码审查，但宽阈值也会把合法同类题误报为污染。</p>
+      <p><strong>时间新鲜度幻觉：</strong>新题晚于预训练截止并不保证后训练、RAG 或开发团队未见过。时间戳须可信，题目发布和解答公开之间的窗口也要记录；新题同时可能更难。</p>
+      <p><strong>开发循环泄漏：</strong>每次私有测试只给一个总分，仍可被大量试验用于选择最优 prompt。频繁比较之后，需要新的终检，不是把旧测试重命名为 holdout。</p>
+      <p><strong>变体失真：</strong>改路径或数字可能无意提高难度，造成误判。用独立标注、多个方向与任务家族配对，报告变体有效率，而非只展示下降的案例。</p>
+      <p><strong>黑盒证据不足：</strong>训练清单不可见时不能证明无污染，也不能凭高分认定作弊。报告确认、强烈怀疑与未知三个层级，并说明每类结论会怎样改变发布门。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>训练权重重叠、运行时检索解答和开发过程反复调题是不同污染路径，审计与修复方式不同。</li><li>exact overlap 为零不等于干净；需查近重复、答案讨论、不可见语料与工具索引。</li><li>新时间/来源 holdout、独立变体和资源侧效果提高外推证据；时间新不自动防后训练与 RAG 泄漏。</li><li>榜单分数要按确认污染、可疑和未知分层报告，不能由高分直接断言真能力或作弊。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>来源与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://arxiv.org/abs/2310.17623'>Oren 等，Proving Test Set Contamination in Black Box Language Models</a> — 作者提出特定黑盒条件下的污染检测方法，不构成通用无污染证明。</li><li><a href='https://arxiv.org/abs/2403.07974'>LiveCodeBench: Holistic and Contamination Free Evaluation of Large Language Models for Code</a> — 作者报告持续新题的基准设计；标题中的 contamination free 是其设计目标，不保证所有运行时/开发路径无泄漏。</li><li><a href='https://arxiv.org/abs/2310.06770'>Jimenez 等，SWE-bench: Can Language Models Resolve Real-World GitHub Issues?</a> — 作者报告真实仓库 issue 的任务与评测方式。</li><li><a href='https://arxiv.org/abs/2107.03374'>Chen 等，Evaluating Large Language Models Trained on Code</a> — 原始代码生成评测与 HumanEval 背景，需另审训练/开发暴露。</li><li><a href='https://arxiv.org/abs/1506.02629'>Dwork 等，Generalization in Adaptive Data Analysis and Holdout Reuse</a> — 原始研究，支持反复使用 holdout 选择方案的泛化风险。</li></ul><p>链接和标题于 2026-12-07 核验。三路径审计、变体任务与 Agent 资源侧验收是编辑性工程综合，不是某个当前模型训练语料或 benchmark 的独立审计结果。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>专题收束与下一站</h2></header>
+        <div class="section-copy"><p><strong>本专题已讲完：</strong>1/2 区分逐字输出的常见模式、当前上下文泄入与训练记忆，使用稀有度、lineage、合成 canary 和去重对照分层取证。2/2 把训练题重叠、运行时答案可达与开发 holdout 复用分开审计，用时间/来源切分、独立变体与资源侧效果提高外推证据。两篇共同回答：文本复述和榜单高分都不是单一来源证明，Agent 需要可追溯数据与任务验收边界。</p><p><strong>尚未讲完：</strong>本专题的记忆取证、污染审计与评测发布链已闭合。具体模型的训练语料、后训练更新和工具索引若不可见，污染程度仍是未知，不能凭本文填写。</p><p><strong>下一篇起点：</strong>回到系统路线，选择独立问题：当 Agent 的计划要跨多个外部工具执行，工具 schema 看似匹配，为什么仍可能在单位、默认值与副作用语义上错配？明天不续讲本专题。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">LLM Training Data Provenance Internals · Part 2 of 2</p>
+      <h1>The Agent Aced the Benchmark. Did It Solve the Tasks or See the Answers?</h1>
+      <p class="dek">Extend training lineage into contamination audits. Separate training overlap, runtime answer access, and development feedback, then use time/source splits, sealed holdouts, task variants, and resource effects to grade generalization evidence.</p>
+      <div class="issue-meta"><span>2026-12-07</span><span>20 min read</span><span>Benchmark contamination / Adaptive overfitting / Agent evaluation / Fresh holdouts / Data provenance</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>An agent scores highly on a public code-repair benchmark. It identifies the likely fix location for known issues and submits plausible patches. The team wants to cite the score as proof that it can handle new customer repositories. But benchmark issues, solution patches, and discussion threads may be in pretraining or fine-tuning data. A runtime search tool may retrieve a public solution directly. The team may also have repeatedly tuned prompts and tool routing against the same questions. All three paths can raise a score, but their mechanisms and remedies differ.</p>
+      <p><strong>Today's proposition:</strong> contamination is not one binary flag. A model's weights seeing an item or answer, a runtime environment placing a solution in context, and developers repeatedly adapting to holdout feedback are different leakages. To claim agent capability, freeze tasks and tool environments, audit accessible corpora and access paths, isolate solution artifacts, build fresh holdouts split by time, source, and task family, and accept real resource effects rather than only final prose. A high score can reflect real skill or memory. Without evidence, do not assert either as the unique cause.</p>
+      <p>Yesterday explained why verbatim reproduction does not prove a unique training origin and why canary exposure applies to a controlled candidate set. This closes LLM Training Data Provenance Internals 2/2 by moving from lineage to benchmarks and development feedback without repeating the canary equation. A November issue treated distribution shift in general; this one targets benchmark material entering the system itself.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Separate training contamination from development leakage</h2></header>
+        <div class="section-copy"><p>Training contamination puts benchmark items, answers, or near duplicates into parameter updates. A model may behave as if it generalizes by recognizing familiar examples. Runtime leakage needs no weight change: search indexes, repository history, RAG, memory, or tool fixtures may contain a reference solution. The agent can make a permitted tool call yet merely find the benchmark patch. Development leakage is subtler. Each evaluation result changes the next prompt, model selection, tool description, or stop rule. A holdout repeatedly inspected becomes progressively like training data.</p>
+      <p>Proving Test Set Contamination in Black Box Language Models proposes a statistical method in specific black-box settings; it is an author method, not a universal certification. LiveCodeBench introduces continuously fresh code tasks to reduce exposure to already public items, with author-reported benchmark properties. Fresh items do not prevent runtime retrieval of answers or repeated tuning. SWE-bench evaluates real repository issues, reminding us that an agent unit includes versioned repo, tests, and patch effect rather than an answer string alone. Adaptive-data-analysis work shows that repeatedly reusing a holdout while selecting configurations from its feedback weakens generalization estimates.</p>
+      <p>“Did the model memorize this item?” and “Can this benchmark score generalize?” are different questions. The former may be investigated with training inventories, prefix tests, or matched baselines. The latter also requires auditing tool access, development history, and resource-side acceptance. Zero exact item matches cannot rule out solution documents, transformed near-duplicates, or adaptive overfitting.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Treat the benchmark as a controlled measurement system</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='leak-en-title leak-en-desc'><title id='leak-en-title'>Three leakage paths into an agent evaluation</title><desc id='leak-en-desc'>Evaluation items or answers can enter model weights through training, arrive at runtime through prompts or retrieval tools, or leak through repeated development tuning and leaderboard feedback. Each can inflate observed score but requires different evidence. Sealed tasks and graders, isolated solution files, access logs, and resource-side outcomes narrow the routes.</desc><rect x='14' y='100' width='174' height='80' rx='8' fill='#20312a'/><rect x='230' y='14' width='174' height='72' rx='8' fill='#9f4939'/><rect x='230' y='103' width='174' height='72' rx='8' fill='#8e6935'/><rect x='230' y='192' width='174' height='72' rx='8' fill='#5c6251'/><rect x='451' y='100' width='281' height='80' rx='8' fill='#20312a'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='132'>Sealed eval task</text><text x='27' y='157'>task · grader</text><text x='243' y='42'>Training weights</text><text x='243' y='68'>pretrain · finetune</text><text x='243' y='131'>Runtime context</text><text x='243' y='157'>prompt · retrieval</text><text x='243' y='220'>Development loop</text><text x='243' y='246'>leaderboard · tuning</text><text x='464' y='131'>Score / resource effect</text><text x='464' y='157'>leakage audit</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M188 140H209V50H230'/><path d='M188 140H230'/><path d='M188 140H209V228H230'/><path d='M404 140H451'/></g></svg><figcaption>Original explanatory illustration: training contamination, runtime answer leakage, and development-loop overfitting are distinct. Fresh tasks and independent effect acceptance strengthen evidence without proving absolute absence of contamination. Scroll horizontally on mobile.</figcaption></figure>
+      <h3>1. Freeze the full evaluation unit and access boundary</h3><p>For each task preserve item ID, publication and sealing times, source repository and commit, allowed tools, initial state, authority, hidden grader version, target resource effect, and acceptable solution set. Separately record model checkpoint, known training-cutoff evidence, post-training stages, agent prompt, tool-index version, and memory version. Sealing the question while a search tool can retrieve the answer file is not a sealed evaluation. Keep grader and solution artifacts outside the agent-visible workspace; trace actual file and URL reads.</p>
+      <h3>2. Audit three access paths</h3><p>Against visible training corpora run exact, n-gram, and near-duplicate comparisons over item text, reference answer, issue discussion, and solution patch. Cluster by original source so mirrors are not mistaken for independent items. Scan runtime indexes similarly and use access logs to see whether the agent actually read an answer. Preserve every public or private leaderboard query, prompt change, model choice, and human analysis in the development process. With black-box training data, report “training overlap unconfirmed and not ruled out,” not zero contamination after a failed search.</p>
+      <h3>3. Build fresh holdouts without fetishizing timestamps</h3><p>Prefer tasks verifiably created after the frozen model and agent version, split by source repository, customer, template, and task family. Between creation and evaluation, keep solutions out of allowed retrieval indexes and development feedback. If the trainer later fine-tunes, distills, or updates data, “after pretraining” is insufficient. A temporal split may also change difficulty. Match task type, complexity, and tool availability and report how the new set differs from the old one.</p>
+      <h3>4. Challenge answer recall with task variants</h3><p>In isolation, change entity names, data version, repository paths, or tool observations in ways that preserve the problem type but require recalculating the answer. An agent solving from current evidence should adapt tool queries and patches; a system recalling the old issue may repeat an obsolete fix. Independently validate that each variant remains well-formed, comparable in difficulty, and has an accepted outcome. Do not break a task and call the resulting score drop proof of contamination. Report several variation directions and unchanged controls together.</p>
+      <h3>5. Accept resource effects instead of reference prose</h3><p>For code tasks verify that a patch applies at the specified commit, tests pass, and regressions are absent. For browser tasks verify actual state changes; for data tasks reconcile source records. Preserve the agent trajectory: what it read, what tools it invoked, and what the resource did. Text similarity alone can reward copied public solutions or penalize a valid alternative implementation. Seal and version the grader itself so developers do not tune directly to its quirks.</p>
+      <h3>6. Report release claims by evidence level</h3><p>List confirmed training overlap, runtime answer access, and development holdout reuse separately. Mark unauditable black-box training unknown. Report scores and coverage for old public items, fresh time/source holdouts, validated variants, and real task samples separately. High public score with a sharp drop on fresh tasks signals generalization risk; it does not identify training contamination as the unique cause. Gate release on independent effects, tool safety, and failure slices rather than one leaderboard rank.</p>
+      <pre><code>freeze(task, source, timestamp, tools, grader, expected_effect)
+audit_overlap(training_visible, runtime_index, development_feedback)
+holdout = split_by_time_source_and_task_family(tasks)
+variants = independently_validate_counterfactual_tasks(holdout)
+run_agent_without_solution_access(holdout, variants)
+report_scores_by_evidence_level_and_resource_effect()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: what a score mixes</h2></header>
+        <div class="section-copy"><p>Let E be evaluation items and T_visible an accessible training corpus. <code>OverlapExact=|E∩T_visible|/|E|</code> counts only exact item matches. |E| is the item count; the intersection uses canonical item IDs or content matching. It misses transformed questions, solution discussions, invisible training material, runtime retrieval, and development feedback. Near-duplicate thresholds improve recall but introduce false positives requiring sampled adjudication. “Zero percent exact overlap” is a result only for the searched corpora and rule.</p>
+      <p>Conceptually decompose observed score as <code>S_obs=π·S_exposed+(1−π)·S_unexposed</code>. Here π is the fraction exposed through any leakage path, S_exposed the success rate on exposed items, and S_unexposed that on others. If π=0.10, exposed success is 100 percent, and unexposed success is 60 percent, aggregate score becomes 64 percent. This is a decomposition, not a way to infer π from one observed 64 percent. Exposure may be unknown and correlated with task difficulty; the two rates are not causal counterfactuals for identical tasks. Report verifiable strata and uncertainty separately.</p>
+      <p>Repeated prompt tuning also makes a holdout a selection target. Try 100 routing policies and publish only the highest score: even with identical real ability, sampling noise can make that maximum optimistic. Once a test set selects a policy, it is no longer an independent final check. Reserve a sealed set or new tasks and freeze model, agent, tools, and grader versions. A variant-score drop is likewise not proof of contamination without difficulty controls.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Model choice:</strong> procurement or switching should not depend on one public leaderboard. Ask for training and post-training transparency, matched fresh tasks, runtime retrieval configuration, and tool-effect evidence; mark opaque parts unknown. A model may genuinely solve common tasks or benefit from exposure. Outer-environment evaluation narrows, but does not erase, that uncertainty.</p>
+      <p><strong>Evaluation platform:</strong> separate permissions for task bundles, solutions, graders, tool indexes, and development feedback. Log benchmark access and rotate to new holdouts after a preregistered query budget. If an agent is allowed to search public documentation, define which documents are legitimate task evidence and which are leaked reference solutions.</p>
+      <p><strong>Safety and provenance:</strong> even a correct patch fails the task contract if the agent copied a forbidden answer file. Externally sent content still follows customer rights and sink policy. Benchmark performance does not replace resource authorization or a source chain.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Exact-match-only audit:</strong> renamed entities, translated issues, moved code paths, or answers embedded in discussions bypass exact hashes. Near-duplicate search needs semantic or code review, while broad thresholds can falsely flag legitimate same-type tasks.</p>
+      <p><strong>Illusion of temporal freshness:</strong> tasks after a pretraining cutoff may still enter post-training, RAG, or the development team. Timestamps need provenance; record the interval between task creation and public solution release. Fresh tasks may also be harder.</p>
+      <p><strong>Development-loop leakage:</strong> even a single aggregate score from a private test can guide selection across many prompt trials. After extensive comparison, a new final check is needed; renaming the old test “holdout” does not restore independence.</p>
+      <p><strong>Broken variants:</strong> changing paths or numbers can accidentally raise difficulty. Use independent adjudication, several variation directions, and task-family pairing; report variant validity rather than only cases that drop.</p>
+      <p><strong>Opaque training evidence:</strong> without a training inventory, absence of contamination cannot be proven, but high score is not proof of cheating either. Report confirmed, strongly suspected, and unknown levels and how each affects the release gate.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>Training overlap, runtime retrieval of answers, and repeated development tuning are distinct contamination paths with different audits and fixes.</li><li>Zero exact overlap is not clean evidence; inspect near duplicates, solution discussions, opaque corpora, and tool indexes.</li><li>Fresh time/source holdouts, validated variants, and resource-side effects strengthen generalization evidence. Recent creation does not prevent post-training or RAG leakage.</li><li>Stratify leaderboard results by confirmed, suspected, and unknown exposure rather than equating a high score with either true ability or cheating.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://arxiv.org/abs/2310.17623'>Oren et al., Proving Test Set Contamination in Black Box Language Models</a> — author method under particular black-box conditions, not universal proof of a clean model.</li><li><a href='https://arxiv.org/abs/2403.07974'>LiveCodeBench: Holistic and Contamination Free Evaluation of Large Language Models for Code</a> — author-reported continually fresh benchmark design. “Contamination free” in its title is a design goal, not a guarantee against every runtime or development leak.</li><li><a href='https://arxiv.org/abs/2310.06770'>Jimenez et al., SWE-bench: Can Language Models Resolve Real-World GitHub Issues?</a> — author-reported tasks and evaluation based on real repository issues.</li><li><a href='https://arxiv.org/abs/2107.03374'>Chen et al., Evaluating Large Language Models Trained on Code</a> — original code-generation evaluation and HumanEval background, with training/development exposure requiring separate audit.</li><li><a href='https://arxiv.org/abs/1506.02629'>Dwork et al., Generalization in Adaptive Data Analysis and Holdout Reuse</a> — original study supporting the risk of selecting configurations through repeated holdout reuse.</li></ul><p>Links and titles checked on 2026-12-07. The three-path audit, task variants, and agent resource-side acceptance are editorial engineering synthesis, not an independent audit of any current model corpus or benchmark.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Series close and next stop</h2></header>
+        <div class="section-copy"><p><strong>Completed in this series:</strong> Part 1 separated common patterns, current-context leakage, and training memory behind verbatim output, using rarity, lineage, synthetic canaries, and dedup contrasts to grade evidence. Part 2 audited training-item overlap, runtime answer accessibility, and reused development holdouts separately, adding time/source splits, validated variants, and resource-side effects for stronger generalization claims. Together the parts show that neither reproduction nor a leaderboard score proves one origin; an agent needs traceable data and task-acceptance boundaries.</p><p><strong>Still open:</strong> memorization evidence, contamination audit, and evaluation release form a complete chain for this series. If a concrete model's training corpus, post-training updates, or tool index is opaque, exposure remains unknown and is not filled in here.</p><p><strong>Next starting point:</strong> return to the systematic path with a separate question: when an agent plan spans several external tools, why can matching schemas still disagree on units, defaults, and side-effect semantics? This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-06.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">模型复述了一段原文，就证明它记住了训练数据吗？</strong><strong data-nav-language="en" hidden>The Model Repeats a Passage. Did It Memorize the Training Text?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
