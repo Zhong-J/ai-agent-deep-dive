@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-08",
+  "slug": "agent-cross-tool-unit-default-effect-semantic-contracts",
+  "readingMinutes": 20,
+  "topicId": "agent-cross-tool-unit-default-effect-semantic-contracts",
+  "series": {
+    "id": "agent-tool-semantic-composition-internals",
+    "title": {
+      "zh": "Agent Tool Semantic Composition Internals",
+      "en": "Agent Tool Semantic Composition Internals"
+    },
+    "part": 1,
+    "total": 2,
+    "complete": false
+  },
+  "title": {
+    "zh": "三个 Tool 的 JSON 都合法，Agent 为什么仍买错数量？",
+    "en": "All Three Tool Calls Have Valid JSON. Why Did the Agent Buy the Wrong Quantity?"
+  },
+  "dek": {
+    "zh": "用件、箱、币种、仓库和默认值构造跨工具语义类型；说明报价、库存读取与购买提交为何不能仅凭 schema-valid 字段相接。",
+    "en": "Compose semantic types for pieces, cases, currency, warehouse, and defaults. Show why a quote, stock read, and purchase commit cannot be chained merely because each JSON object validates."
+  },
+  "tags": [
+    "Tool contracts",
+    "Dimensional analysis",
+    "Defaults",
+    "Effect semantics",
+    "Agent planning"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>用户要“从仓库 A 买恰好 3 件商品 P，最多花 30 美元”。库存工具回 <code>available: 48</code>，单位是件、仓库 A；报价工具回 <code>amount: 80</code>，币种 USD、按每箱 12 件；购买工具的参数 <code>quantity: 3</code> 是整数，省略 unit 默认“箱”、省略 warehouse 默认 B。模型把 80÷12×3 算成 20 美元，觉得预算足够，下单 JSON 也通过 schema。实际效果却可能是 B 仓库的 3 箱、36 件、240 美元。每个字段都有效，跨工具组合错了。</p>\n      <p><strong>今日命题：</strong>跨工具计划不能只拼接字段名和 JSON 类型。它需要把实体、单位、币种、数量基准、默认值、有效时间以及 read/quote/reserve/commit 的效果写成可判定的语义契约；在提交前展开默认值并核对最终动作是否满足用户原意。若购买接口只支持整箱，“恰好 3 件”没有合法映射，正确结果是澄清或停止，不是自动向上取整。</p>\n      <p>9 月 25 日已讲过单个工具的 schema、runtime 与资源侧三层；11 月 18 日讲过多工具 observation 的实体和时间对齐。今天专看跨工具的量纲与效果错配。下一篇处理合同版本变化、效果顺序和跨工具执行验收。</p>",
+        "en": "<p>The user asks, “Buy exactly 3 pieces of product P from warehouse A, spending at most USD 30.” Inventory returns <code>available: 48</code> pieces at A. Price returns <code>amount: 80</code> USD per case of 12 pieces. Purchase accepts integer <code>quantity: 3</code>; omitted unit defaults to cases and omitted warehouse to B. The model calculates 80÷12×3=USD 20, decides the budget is safe, and emits schema-valid JSON. The actual effect may be 3 cases, 36 pieces, USD 240, from B. Every field is valid. The composition is wrong.</p>\n      <p><strong>Today's proposition:</strong> a plan spanning tools cannot join field names and JSON types alone. It needs decidable semantic contracts for entity, unit, currency, quantity basis, defaults, validity time, and the effect categories read, quote, reserve, and commit. Expand defaults and check the final canonical action against user intent before commit. If the purchase API supports only whole cases, “exactly 3 pieces” has no legal mapping. Clarify or stop rather than silently round up.</p>\n      <p>September 25 covered one tool's schema, runtime, and resource boundaries. November 18 covered entity and time alignment across observations. Today's narrower problem is dimensional and effect mismatch across tools. Part 2 handles contract version changes, effect sequencing, and end-to-end execution acceptance.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "把 Schema-valid 调用编译成业务动作",
+        "en": "Compile schema-valid calls into business actions"
+      },
+      "html": {
+        "zh": "<p>JSON Schema 与 OpenAPI 可约束类型、必填字段、枚举、格式及接口形状，帮助模型生成机器能解析的调用。但一个 <code>number</code> 并不携带“件/箱/美元/美分”的量纲；<code>default</code> 在 JSON Schema 中是注解，不意味着所有验证器会自动替请求填值。真正解释省略字段的往往是服务器或 adapter。模型若在 prompt 里猜默认值，既不受版本控制，也无法证明购买效果与用户批准相同。</p>\n      <p>UCUM 给度量单位提供机器可读代码与转换规则；但“每箱 12 件”是商品和供应商的包装合同，不会由通用单位表自动知道。转换数值不等于改变可购买粒度：80 USD/case÷12 可算约 6.67 USD/piece 的参考成本，却不能让只卖整箱的接口交付恰好 3 件。报价工具的只读数字也不一定锁定购买时价格。HTTP 的 safe/idempotent 方法语义有助区分请求性质，仍不能代替具体业务的 quote、reserve 和 commit 合同。</p>\n      <p>因此，模型面向工具的字段是语法层；编译后的 typed intent、数据版本与可执行效果才是计划层。Agent 可提出“买 3”，adapter 必须把它解释为“3 件、A 仓库、预算 30、不可替代”的规范化目标；若购买 API 只能实现“3 箱、B 仓库”，两者不等价。成功的 HTTP 响应不能反向证明用户想要那个效果。</p>",
+        "en": "<p>JSON Schema and OpenAPI can constrain types, required fields, enums, formats, and interface shape, helping a model emit parseable calls. A <code>number</code> does not carry the dimension pieces, cases, USD, or cents. In JSON Schema <code>default</code> is an annotation; validators do not universally fill omitted values. The server or adapter often interprets omission. A model guessing defaults in its prompt is neither versioned nor evidence that a purchase matches approval.</p>\n      <p>UCUM supplies machine-readable unit codes and conversions. Yet “12 pieces per case” is a product and supplier packaging contract; a general unit table cannot infer it. Numerical conversion does not change order granularity. USD 80 per case divided by 12 yields an approximate reference cost per piece, but a case-only API cannot deliver exactly 3 pieces. A read-only quote need not lock purchase-time price. HTTP safe and idempotent method semantics help categorize requests, but concrete quote, reserve, and commit contracts remain business-specific.</p>\n      <p>Thus model-facing fields form a syntax layer; typed intent, data versions, and executable effects form the plan layer. The agent may propose “buy 3,” but the adapter must represent the canonical goal as 3 pieces, warehouse A, budget 30, no substitution. If the purchase API can only implement “3 cases at B,” the action is not equivalent. A successful HTTP response cannot retroactively establish that the user wanted that effect.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "跨工具语义编译器怎样阻断错买",
+        "en": "How a cross-tool semantic compiler blocks the wrong purchase"
+      },
+      "html": {
+        "zh": "<figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='units-zh-title units-zh-desc'><title id='units-zh-title'>三个合法 Schema 之间的语义错配</title><desc id='units-zh-desc'>用户要求仓库 A 的 3 件商品 P。库存工具回 48 件 A；价格工具回每箱 80 美元且每箱 12 件；购买工具 quantity=3 默认按箱、warehouse 默认 B。所有 JSON 都合法，若不展开单位和默认值，实际效果会是仓库 B 的 3 箱即 36 件、240 美元，违背用户意图。</desc><rect x='14' y='22' width='170' height='80' rx='8' fill='#20312a'/><rect x='226' y='22' width='170' height='80' rx='8' fill='#20312a'/><rect x='438' y='22' width='170' height='80' rx='8' fill='#8e6935'/><rect x='226' y='178' width='170' height='80' rx='8' fill='#9f4939'/><rect x='438' y='178' width='170' height='80' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>意图：3 件 A</text><text x='27' y='79'>SKU P</text><text x='239' y='53'>库存：48 件 A</text><text x='239' y='79'>read</text><text x='451' y='53'>报价：80 美元/箱</text><text x='451' y='79'>12 pieces/case</text><text x='239' y='209'>购买：3 箱 B</text><text x='239' y='235'>defaults expanded</text><text x='451' y='209'>语义门：拒绝</text><text x='451' y='235'>exactness fails</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M184 62H226'/><path d='M396 62H438'/><path d='M523 102V140H311V178'/><path d='M396 218H438'/></g></svg><figcaption>原创示意：字段类型合法不等于量纲、默认值与副作用相容；语义编译器应在提交前拒绝无法满足的“恰好 3 件”。手机可横向滑动。</figcaption></figure>\n      <h3>1. 将用户意图提升为带量纲的目标</h3><p>先保存规范化目标 <code>sku=P, quantity=3 piece, warehouse=A, maxSpend=30 USD, exact=true</code>。exact=true 是关键：多买、换仓库或替换商品都不算完成。数量类型不能只写整数；要有物理维度、单位、商品键与包装基准。货币值含币种、税费范围与报价时间；若用户只说“30”却没币种，须澄清而非沿用上一工具的默认。</p>\n      <h3>2. 把工具结果装入语义 envelope</h3><p>库存的 48 带 SKU、仓库 A、件、可售范围、sourceRevision；报价的 80 带 USD、每箱、每箱 12 件、数量档、生效区间、税费是否包含和 sourceRef。缺少任何会改变结论的字段都标 unknown，而不是让模型补常识。跨工具连接先核对商品与仓库，再核对单位与价格基准；“同叫 P”若实际是不同包装 SKU，不能直接 join。工具输出可能不可信或部分覆盖，原文引用仍要保留。</p>\n      <p>编译器应为每条跨工具边留下类型检查记录：上游值的实体/量纲、转换规则与包装元数据版本、下游参数的预期类型，以及失败原因。若报价是 P/A 的每箱价格，购买参数却指向 P/B，即使 USD 和箱单位一致，实体范围仍不一致。错误要返回 unit_mismatch、scope_mismatch 或 unsatisfiable_effect，不能统称“模型参数不对”。</p>\n      <h3>3. 在动作生成前做量纲与可行性检查</h3><p>若价格按箱而目标按件，转换必须拿到包装合同。3 件对应 0.25 箱，但购买接口只接受整箱整数；数学上可以计算单位价，业务上无法提交恰好 3 件。选择 1 箱会交付 12 件并花 80 美元，超预算且违背 exact；选择 quantity=3 会买 36 件。语义编译器应返回 unsatisfiable_or_clarify，附可选替代方案，而不是把 0.25 四舍五入或把 3 原样传给 API。</p>\n      <h3>4. 展开默认值后再绑定批准</h3><p>假设用户后来明确同意买 1 箱且提高预算，adapter 也不能省略 warehouse：购买服务默认 B，而用户仍要求 A。先依据当前工具合同展开 unit=case、warehouse=B、税费和配送模式等默认，再生成规范化动作与 digest，交用户或权限门审核。若默认值与目标冲突，要显式传 A；若 API 不支持 A，则再拒绝。审批只覆盖最终展开的效果，不能覆盖“看上去是 1”的裸 JSON。</p>\n      <p>省略、显式 null 与空字符串也可能触发不同服务行为；只有服务合同能决定含义。签字前的预览和执行时的 adapter 必须使用同一份版本化默认表，并把展开结果记入审计包。若服务改了默认值，即使模型输出未变，规范化效果 digest 也应变化，旧批准不自动延续。</p>\n      <h3>5. 将报价、预留和购买分成不同效果</h3><p>读取库存不锁库存；quote 不保证最终成交价；reserve 可能占用库存但未付款；purchase 可能产生订单和外部通知。每一阶段声明前置条件、资源侧 operation ID、可撤销性和后置条件。Agent 不能把 quote HTTP 200 当购买成功，也不能把 reserve 的“accepted”写成已交付。提交前重新核对库存、价格和批准版本；提交后从订单系统读回实际数量、仓库、总价与状态。具体并发、版本迁移和部分失败留到下一篇。</p>\n      <pre><code>goal = typed_intent(user_request)\nfacts = normalize(inventory, quote, product_packaging)\nif not dimensional_and_entity_match(goal, facts): return CLARIFY\ncall = expand_server_defaults(purchase_schema_version, proposed_args)\nif not effect_equivalent(call, goal): return REJECT_OR_REAPPROVE\nreturn dispatch_with_preconditions_then_verify_effect(call)</code></pre>",
+        "en": "<figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='units-en-title units-en-desc'><title id='units-en-title'>Semantic mismatch across three schema-valid tools</title><desc id='units-en-desc'>The user wants exactly 3 pieces of P from warehouse A. Inventory reports 48 pieces at A. Price quotes USD 80 per case of 12. Purchase interprets quantity=3 as cases and defaults warehouse to B. Every JSON is valid, yet without unit and default expansion the effect is 3 cases, 36 pieces, USD 240, at B—contrary to intent.</desc><rect x='14' y='22' width='170' height='80' rx='8' fill='#20312a'/><rect x='226' y='22' width='170' height='80' rx='8' fill='#20312a'/><rect x='438' y='22' width='170' height='80' rx='8' fill='#8e6935'/><rect x='226' y='178' width='170' height='80' rx='8' fill='#9f4939'/><rect x='438' y='178' width='170' height='80' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>Intent: 3 pieces A</text><text x='27' y='79'>SKU P</text><text x='239' y='53'>Stock: 48 pieces A</text><text x='239' y='79'>read</text><text x='451' y='53'>Quote: USD 80/case</text><text x='451' y='79'>12 pieces/case</text><text x='239' y='209'>Buy: 3 cases B</text><text x='239' y='235'>defaults expanded</text><text x='451' y='209'>Semantic gate: stop</text><text x='451' y='235'>exactness fails</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M184 62H226'/><path d='M396 62H438'/><path d='M523 102V140H311V178'/><path d='M396 218H438'/></g></svg><figcaption>Original explanatory illustration: valid field types do not ensure compatible units, defaults, or effects. The semantic compiler should reject an unsatisfiable “exactly 3 pieces” before commit. Scroll horizontally on mobile.</figcaption></figure>\n      <h3>1. Lift user intent into a dimensioned goal</h3><p>Preserve canonical intent <code>sku=P, quantity=3 piece, warehouse=A, maxSpend=30 USD, exact=true</code>. exact=true matters: extra pieces, another warehouse, or a substitute item do not complete the task. Quantity is not merely an integer; it needs dimension, unit, product key, and packaging basis. Money carries currency, tax scope, and quote time. If the user said only “30” without a currency, clarify instead of inheriting the last tool's default.</p>\n      <h3>2. Wrap observations in semantic envelopes</h3><p>Inventory's 48 carries SKU, warehouse A, pieces, sellable coverage, and sourceRevision. Quote's 80 carries USD, per case, 12 pieces per case, quantity tier, validity interval, whether tax is included, and sourceRef. Mark a missing field unknown when it can change the decision; do not ask the model to supply common sense. Before composing tools, match product and warehouse, then unit and price basis. Two values named P may refer to different package SKUs. Tool output can be untrusted or partial, so keep raw references.</p>\n      <p>For each cross-tool edge, retain a type-check record: upstream entity and dimension, the conversion function and version of packaging metadata, expected downstream parameter type, and reason for failure. If a quote is for P at A per case while the purchase argument targets P at B, matching USD and case units still do not make the scopes compatible. Return typed errors such as unit_mismatch, scope_mismatch, or unsatisfiable_effect instead of one vague “bad model arguments.” That trace lets an engineer see whether the plan, source data, or adapter contract needs repair.</p>\n      <h3>3. Check dimensions and feasibility before generating an action</h3><p>When price is per case and intent per piece, conversion requires the packaging contract. Three pieces equal 0.25 case, while the purchase API accepts only integer cases. A reference unit price is computable, but exactly 3 pieces cannot be committed. Rounding to 1 case delivers 12 pieces for USD 80, exceeding budget and exactness. Passing quantity=3 buys 36 pieces. The semantic compiler returns unsatisfiable_or_clarify with alternative options; it does not round 0.25 or forward 3 unchanged.</p>\n      <h3>4. Expand defaults before binding approval</h3><p>Suppose the user later explicitly accepts 1 case and raises the budget. The adapter still cannot omit warehouse: purchase defaults to B while the user requires A. Expand unit=case, warehouse=B, tax and delivery mode according to the current tool contract, then produce a canonical action and digest for user or policy approval. If a default conflicts with intent, pass A explicitly. If the API cannot target A, reject again. Approval covers the expanded effect, not bare JSON that appears to say only “1.”</p>\n      <p>Omission, explicit null, and an empty string may also trigger different service behavior; only the service contract defines them. Preview shown for approval and the adapter used at execution must share the same versioned default table. When a service changes a default, the canonical effect digest should change even if the model emits identical JSON. Old approval does not automatically carry over. This makes a hidden default change observable as a plan-compatibility event rather than a surprise order.</p>\n      <h3>5. Type quote, reserve, and purchase as different effects</h3><p>Reading inventory does not lock stock. A quote need not guarantee final price. Reserve may occupy stock without payment. Purchase may create an order and external notification. Each stage declares preconditions, resource-side operation ID, reversibility, and postconditions. A quote's HTTP 200 is not purchase success; reserve “accepted” is not delivery. Recheck stock, price, and approval versions before commit. After commit read back actual quantity, warehouse, total, and order state from the owner. Concurrency, contract evolution, and partial failures continue tomorrow.</p>\n      <pre><code>goal = typed_intent(user_request)\nfacts = normalize(inventory, quote, product_packaging)\nif not dimensional_and_entity_match(goal, facts): return CLARIFY\ncall = expand_server_defaults(purchase_schema_version, proposed_args)\nif not effect_equivalent(call, goal): return REJECT_OR_REAPPROVE\nreturn dispatch_with_preconditions_then_verify_effect(call)</code></pre>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：能换算不等于可下单",
+        "en": "Essential mathematics: convertible is not orderable"
+      },
+      "html": {
+        "zh": "<p>若一箱含 12 件，目标 <code>q_piece=3 piece</code> 映射为 <code>q_case=q_piece/(12 piece/case)=0.25 case</code>。q_piece 是用户要求的件数，q_case 是提交接口的箱数，12 piece/case 是供应商包装率。购买接口的合法域是非负整数箱；0.25 不在域内。把 0.25 向上取整到 1 会改变目标为 12 件，不能因数值转换成立就认为用户授权。UCUM 一类单位体系可帮助处理量纲，但包装率和整箱约束来自业务合同。</p>\n      <p>价钱计算同样有条件：<code>3 piece × (80 USD/12 piece)=20 USD</code> 只是可分割购买时的理论参考；实际 3 case 的名义报价是 <code>3 case × 80 USD/case=240 USD</code>，且 warehouse 默认 B。前式没有合法可执行动作，后式不是用户目标。若含税/运费或阶梯价未明，240 也只是指定报价合同下的值，不能宣称最终账单。工程意义是先判断动作是否存在，再优化价格。</p>\n      <p>跨工具计划可抽象为 <code>Ready(a)=TypedInputs(a) ∧ Preconditions(a) ∧ EffectMatchesGoal(a)</code>。a 是展开默认值后的规范化动作；TypedInputs 检查实体、单位、币种与版本；Preconditions 检查库存、价格和权限在执行点仍可用；EffectMatchesGoal 检查数量、仓库和预算与用户目标一致。任一项未知不能当 true。JSON schema-valid 仅覆盖这些条件的一小部分，成功提交之后仍需资源侧后置条件核对。</p>",
+        "en": "<p>With 12 pieces per case, target <code>q_piece=3 piece</code> maps to <code>q_case=q_piece/(12 piece/case)=0.25 case</code>. q_piece is requested pieces, q_case the purchase API's case count, and 12 piece/case the supplier pack rate. The API's legal domain is nonnegative integer cases; 0.25 lies outside it. Rounding up to one changes the goal to 12 pieces and is not authorized by valid arithmetic. A unit system such as UCUM helps represent dimensions, but pack rate and whole-case restriction come from the business contract.</p>\n      <p>Price arithmetic also has conditions. <code>3 piece × (80 USD/12 piece)=20 USD</code> is a theoretical reference if fractional purchases were allowed. The nominal quote for 3 case is <code>3 case × 80 USD/case=240 USD</code>, with warehouse defaulting to B. The first expression has no executable action; the second is not the user's goal. With unknown tax, shipping, or tiered pricing, even USD 240 is only a value under the stated quote contract, not a final invoice. Determine whether an action exists before optimizing price.</p>\n      <p>Abstract readiness as <code>Ready(a)=TypedInputs(a) ∧ Preconditions(a) ∧ EffectMatchesGoal(a)</code>. Here a is the canonical action after defaults expand. TypedInputs checks entity, unit, currency, and version; Preconditions checks stock, price, and authority at execution; EffectMatchesGoal checks quantity, warehouse, and spend against intent. Unknown is not true. JSON schema validity covers only part of these conditions. Even after a successful submit, read resource-side postconditions.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p><strong>计划表示：</strong>在模型文本与工具 JSON 之间加入 typed intermediate representation，保存数量与货币的单位、实体/范围、default 展开结果和效果类别。模型仍可提出候选动作，但兼容性由确定性代码和资源所有者判断。</p>\n      <p><strong>审批体验：</strong>用户和批准者看到“买 1 箱=12 件、仓库 A、最多 80 美元加税费”这类展开后结果，而不是 quantity=1。若无法满足“恰好 3 件”，应给清楚的不可行原因和可选替代方案，不能默默替用户改目标。</p>\n      <p><strong>测试与成本：</strong>测试同一 schema-valid 调用在 unit=piece/case、仓库默认切换、税费未知、包装变化与 quote 过期下的效果。多一道语义编译增加少量延迟，却可在昂贵的错误采购前阻断；仍要用隔离资源验证最终订单状态。</p>",
+        "en": "<p><strong>Plan representation:</strong> insert a typed intermediate representation between model prose and tool JSON. Preserve quantity and money units, entity and scope, expanded defaults, and effect category. The model can propose actions, but deterministic code and the resource owner decide compatibility.</p>\n      <p><strong>Approval experience:</strong> users and approvers see the expanded result, such as “buy one case = 12 pieces from A, at most USD 80 plus known charges,” not quantity=1. If “exactly 3 pieces” cannot be met, explain why and offer alternatives; do not silently rewrite the goal.</p>\n      <p><strong>Tests and cost:</strong> challenge the same schema-valid call with unit=piece versus case, changed warehouse defaults, unknown tax, changed packaging, and expired quotes. Semantic compilation adds a little latency but can block an expensive wrong purchase. Still verify the final order state in an isolated resource.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>单位只有名字：</strong>piece、case、pack 的映射依 SKU/供应商和时间变化；通用单位换算库不掌握商品包装。若包装元数据缺失，停下澄清，不能让模型从描述里猜“通常一箱 12 件”。</p>\n      <p><strong>默认值漂移：</strong>后端把 warehouse 默认从 A 改 B，旧 JSON 仍通过校验却代表新效果。版本化 adapter 应展开并 fingerprint 默认值；审批与执行版本不一致时重做确认。</p>\n      <p><strong>小数与舍入：</strong>价格除以 12 得到小数不意味着可买 0.25 箱。金额还需声明币种、精度与舍入策略；不能把整数接口随意截断再由模型解释差额。</p>\n      <p><strong>副作用名字误导：</strong>reserve 可能占用库存，quote 可能收费或锁价，也可能纯只读，名字不能代替资源合同。按实际状态转换、可撤销性和回执分类，测试异常路径。</p>\n      <p><strong>组合成本：</strong>每个工具独立合格并不保证整条链合格。类型化编译会增加元数据和校验维护成本；但缺少它会把错误推迟到不可逆提交。下一篇会处理多工具合同版本和顺序带来的剩余风险。</p>",
+        "en": "<p><strong>Units as labels only:</strong> piece, case, and pack mappings vary by SKU, supplier, and time. A general conversion library does not know product packaging. If metadata is absent, clarify; do not have the model guess “usually 12 per case” from prose.</p>\n      <p><strong>Default drift:</strong> backend warehouse default changes from A to B while old JSON still validates but now means a different effect. Version the adapter, expand and fingerprint defaults, and renew approval when approval and execution versions differ.</p>\n      <p><strong>Fractions and rounding:</strong> dividing price by 12 does not make 0.25 case buyable. Money needs currency, precision, and rounding policy. Do not truncate a quantity for an integer API and let the model explain the difference afterward.</p>\n      <p><strong>Misleading effect names:</strong> reserve may occupy stock; quote might charge or lock a price, or be read-only. Names do not substitute for resource contracts. Classify real transitions, reversibility, and receipts and test exceptional paths.</p>\n      <p><strong>Composition cost:</strong> each tool can pass its own tests while the chain fails. Typed compilation adds metadata and validation maintenance, but without it errors reach irreversible commit. Part 2 treats remaining risk from version and ordering across tool contracts.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ol><li>schema-valid JSON 只证明语法；跨工具还要核对实体、件/箱、币种、包装率、默认值与效果。</li><li>能把 80 美元/箱换算成参考单价，不代表接口能交付恰好 3 件；动作不可行就澄清或停止。</li><li>默认值在提交前由当前服务合同展开并绑定批准，不能让 quantity=3 的裸 JSON 偷换为 3 箱 B 仓库。</li><li>quote、reserve 与 purchase 的副作用和后置条件不同，最终成功以订单资源读回为准。</li></ol>",
+        "en": "<ol><li>Schema-valid JSON proves syntax. Cross-tool plans also need entity, piece/case, currency, pack rate, defaults, and effect compatibility.</li><li>Converting USD 80/case to a reference unit price does not make exactly 3 pieces orderable. Clarify or stop when no legal action meets the goal.</li><li>Expand current service defaults and bind them to approval before commit; bare quantity=3 must not silently become 3 cases at B.</li><li>Quote, reserve, and purchase have different effects and postconditions. Verify success by reading back the order resource.</li></ol>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "来源与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://json-schema.org/draft/2020-12/json-schema-validation'>JSON Schema 2020-12 Validation</a> — 规范，定义类型、约束和 default 注解；不保证业务单位或自动填默认值。</li><li><a href='https://json-schema.org/draft/2020-12/json-schema-core'>JSON Schema 2020-12 Core</a> — 规范，区分验证与注解词汇及其处理边界。</li><li><a href='https://spec.openapis.org/oas/v3.1.1.html'>OpenAPI Specification 3.1.1</a> — 规范，描述操作、参数、请求和响应结构；具体效果仍需服务合同。</li><li><a href='https://ucum.org/ucum'>Unified Code for Units of Measure (UCUM)</a> — 官方单位编码资源，可表达标准量纲，不能推断供应商包装率。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9110'>IETF RFC 9110, HTTP Semantics</a> — 规范，定义请求方法的 safe/idempotent 协议语义，不能替代业务 quote/reserve/commit 判断。</li></ul><p>链接和标题于 2026-12-08 核验。商品 P、仓库、报价、默认值和语义编译器是编辑性假设案例，不描述任何当前采购产品。</p>",
+        "en": "<ul><li><a href='https://json-schema.org/draft/2020-12/json-schema-validation'>JSON Schema 2020-12 Validation</a> — specification for types, constraints, and the default annotation, not a guarantee of business units or automatic default filling.</li><li><a href='https://json-schema.org/draft/2020-12/json-schema-core'>JSON Schema 2020-12 Core</a> — specification distinguishing validation and annotation vocabularies and their handling.</li><li><a href='https://spec.openapis.org/oas/v3.1.1.html'>OpenAPI Specification 3.1.1</a> — specification for operation, parameter, request, and response structure; actual effects remain service contracts.</li><li><a href='https://ucum.org/ucum'>Unified Code for Units of Measure (UCUM)</a> — official unit-code resource; it cannot infer a supplier's pack rate.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9110'>IETF RFC 9110, HTTP Semantics</a> — protocol safe/idempotent method semantics, not business quote/reserve/commit policy.</li></ul><p>Links and titles checked on 2026-12-08. Product P, warehouse, quote, defaults, and the semantic compiler are editorial hypothetical examples, not current behavior of any purchasing product.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "已讲完、尚未讲完与下一篇",
+        "en": "Completed, open, and next"
+      },
+      "html": {
+        "zh": "<p><strong>今天已讲完：</strong>从“恰好 3 件 P、仓库 A、30 美元”编译带量纲目标；给库存和报价加单位、币种、包装率、实体和版本；发现只卖整箱的购买 API 无法满足目标；提交前展开 unit/warehouse 默认并区分 quote、reserve、purchase 的效果。JSON 全部合法仍不能推出跨工具语义相容。</p><p><strong>尚未讲完：</strong>若包装率、工具默认或 schema 版本在计划与执行之间变化，怎样决定旧计划是否仍可运行？quote→reserve→purchase 的顺序与部分失败如何处理？如何用可重复的跨工具负例评测合同兼容性，而不只测单个调用？</p><p><strong>下一篇起点：</strong>Agent Tool Semantic Composition Internals 2/2 从今天的 typed intent 与已展开默认动作出发，处理版本迁移、效果序列、部分失败、回滚边界和端到端验收；不重复件/箱的换算。</p>",
+        "en": "<p><strong>Completed today:</strong> compile “exactly 3 pieces of P from A for at most USD 30” into a dimensioned goal; attach unit, currency, pack rate, entity, and version to stock and quote; detect that a whole-case purchase API cannot meet it; expand unit/warehouse defaults before commit; and distinguish quote, reserve, and purchase effects. Valid JSON throughout does not imply semantic compatibility across tools.</p><p><strong>Still open:</strong> when pack rate, tool defaults, or schema version changes between plan and execution, how does the system decide whether an old plan can run? How should quote→reserve→purchase ordering and partial failures work? How can reproducible cross-tool negative cases evaluate composition rather than isolated calls?</p><p><strong>Next starting point:</strong> Agent Tool Semantic Composition Internals 2/2 starts from today's typed intent and default-expanded action, then treats version migration, effect sequencing, partial failure, rollback limits, and end-to-end acceptance without repeating piece/case conversion.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "continues",
+    "established": {
+      "zh": [
+        "跨工具计划须用带实体、单位、币种、包装率、scope 与版本的 typed intent，而非只拼 schema-valid JSON",
+        "数值可换算不代表动作可执行；只卖整箱时恰好 3 件不可满足，不能自动舍入或改仓库",
+        "提交前按当前工具合同展开默认值，规范化效果与用户目标/批准比较，default 注解不保证服务自动填值",
+        "库存读取、报价、预留和购买是不同效果，最终订单数量/价格/仓库需由资源侧读回"
+      ],
+      "en": [
+        "Cross-tool plans require typed intent with entity, unit, currency, pack rate, scope, and version, not merely schema-valid JSON",
+        "Numerical conversion does not make an action executable; exactly 3 pieces is impossible with whole-case sales and must not be rounded or moved to another warehouse",
+        "Expand defaults under the current tool contract before commit and compare canonical effect with user intent and approval; a default annotation does not guarantee server filling",
+        "Inventory read, quote, reserve, and purchase are distinct effects; final quantity, price, and warehouse require resource-side order readback"
+      ]
+    },
+    "next": {
+      "zh": "Agent Tool Semantic Composition Internals 2/2：从 typed intent 与默认展开动作出发，设计版本迁移、效果顺序、部分失败与端到端兼容性评测。",
+      "en": "Agent Tool Semantic Composition Internals 2/2: start from typed intent and expanded defaults to design version migration, effect ordering, partial-failure handling, and end-to-end compatibility evaluation."
+    }
+  }
+}

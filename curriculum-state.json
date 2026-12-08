@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-07",
-  "latestIssueDate": "2026-12-07",
+  "generatedAt": "2026-12-08",
+  "latestIssueDate": "2026-12-08",
   "completedTopics": [
     "llm-agent-benchmark-contamination-training-runtime-adaptive-holdouts",
     "llm-activation-patching-ablation-steering-causal-evaluation-agent-gates",
@@ -72,6 +72,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-08",
+      "topicId": "agent-cross-tool-unit-default-effect-semantic-contracts",
+      "seriesId": "agent-tool-semantic-composition-internals",
+      "part": 1,
+      "complete": false
+    },
     {
       "date": "2026-12-07",
       "topicId": "llm-agent-benchmark-contamination-training-runtime-adaptive-holdouts",
@@ -661,5 +668,26 @@
       "complete": false
     }
   ],
-  "pendingSeries": null
+  "pendingSeries": {
+    "id": "agent-tool-semantic-composition-internals",
+    "nextPart": 2,
+    "established": {
+      "zh": [
+        "跨工具计划须用带实体、单位、币种、包装率、scope 与版本的 typed intent，而非只拼 schema-valid JSON",
+        "数值可换算不代表动作可执行；只卖整箱时恰好 3 件不可满足，不能自动舍入或改仓库",
+        "提交前按当前工具合同展开默认值，规范化效果与用户目标/批准比较，default 注解不保证服务自动填值",
+        "库存读取、报价、预留和购买是不同效果，最终订单数量/价格/仓库需由资源侧读回"
+      ],
+      "en": [
+        "Cross-tool plans require typed intent with entity, unit, currency, pack rate, scope, and version, not merely schema-valid JSON",
+        "Numerical conversion does not make an action executable; exactly 3 pieces is impossible with whole-case sales and must not be rounded or moved to another warehouse",
+        "Expand defaults under the current tool contract before commit and compare canonical effect with user intent and approval; a default annotation does not guarantee server filling",
+        "Inventory read, quote, reserve, and purchase are distinct effects; final quantity, price, and warehouse require resource-side order readback"
+      ]
+    },
+    "next": {
+      "zh": "Agent Tool Semantic Composition Internals 2/2：从 typed intent 与默认展开动作出发，设计版本迁移、效果顺序、部分失败与端到端兼容性评测。",
+      "en": "Agent Tool Semantic Composition Internals 2/2: start from typed intent and expanded defaults to design version migration, effect ordering, partial-failure handling, and end-to-end compatibility evaluation."
+    }
+  }
 }
