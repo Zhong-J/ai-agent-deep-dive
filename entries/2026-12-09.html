@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>Tool 升级后 JSON 仍合法，Agent 的旧计划还能执行吗？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Agent Tool Semantic Composition Internals · 第 2/2 篇</p>
+      <h1>Tool 升级后 JSON 仍合法，Agent 的旧计划还能执行吗？</h1>
+      <p class="dek">从 typed intent 与已展开默认动作进入合同版本迁移、quote→reserve→purchase 效果顺序、部分失败与补偿；用资源侧订单读回和变更注入测试验证整条工具链。</p>
+      <div class="issue-meta"><span>2026-12-09</span><span>约 20 分钟</span><span>Tool contract evolution / Effect sequencing / Sagas / Compensation / End-to-end evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>昨天的用户要“恰好 3 件 P、仓库 A、最多 30 美元”；只卖整箱的购买 API 无法满足，Agent 正确地停下。用户随后明确改为“1 箱、仓库 A、最多 100 美元”，报价为 80 美元。Agent 固定了购买工具 v1 的参数与默认值、预留了 1 箱。执行前工具升级到 v2：旧 JSON 仍通过验证，配送默认从标准改为加急，价格包含范围也变化。购买请求超时，预留仍占库存。若 Agent 只看 schema-valid，继续重复发送或自动释放预留，都可能产生与批准不同的效果。</p>
+      <p><strong>今日命题：</strong>跨工具计划是版本化效果序列，不是一串可复用 JSON。每步都要定义前置条件、提交效果、后置条件和失败/未知分支；工具升级必须比较规范化效果，而非仅验证旧参数仍可解析。部分失败时可发起补偿动作，却不能假定已发生的邮件、付款或库存占用被时间倒回。最终由资源侧订单、预留和费用读回验收整项用户目标。</p>
+      <p>本期完成 Agent Tool Semantic Composition Internals 2/2。它承接昨天的单位、包装率、实体和默认展开，今天专讲版本与执行状态的变化；9 月 18 日已讲过单工具一般重试，12 月 1 日已讲过提交时授权竞态，这里关注组合链的效果语义。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>把 Typed Intent 接到版本化状态机</h2></header>
+        <div class="section-copy"><p>上篇将用户目标编译为 typed intent：P、1 箱、A、预算 100 美元、可接受配送方式及 exactness。今天再为每条边固定工具合同版本：quote 解释价格包含哪些费用；reserve 解释是否真正占库存、租约何时到期；purchase 解释创建订单还是仅接受请求；verify 解释从哪个权威资源确认结果。OpenAPI 与 JSON Schema 可描述结构和部分约束，不能单独证明两个版本的相同参数产生相同效果。</p>
+      <p>Hoare 的前置条件/后置条件写法为串接工具提供检查框架；Sagas 研究把长事务分成多个可补偿步骤，但补偿是一个新动作，不是数据库式全局 rollback。HTTP Semantics 说明 safe/idempotent 方法在协议层的意义，具体 reserve 和 purchase 的效果、去重与超时恢复仍需服务合同。W3C PROV-DM 可表示报价、预留、订单与原始输入的派生关系。本文借这些概念组织 Agent 计划，不声称任何标准自动定义了采购业务状态机。</p>
+      <p>关键变化是执行前要再次编译语义：旧计划的 unit=case、warehouse=A、delivery=standard、quote v7、reservation opR 与批准摘要，是一个不可拆的执行前提。v2 即使新增的只有 optional 字段，也可能改变默认配送和费用；若真实效果变化，旧批准不再覆盖。把工具名保持不变并不能掩盖语义断裂。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>迁移与执行的六个控制点</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='seq-zh-title seq-zh-desc'><title id='seq-zh-title'>报价、预留、购买与补偿的效果状态机</title><desc id='seq-zh-desc'>Agent 在固定合同版本下获得报价，预留一个箱，条件购买并读回订单。预留成功而购买明确失败时可请求释放预留；购买结果未知时须先按 operation ID 对账，不能盲目释放或重试。工具版本改变可能让旧参数语法合法但效果不同。</desc><rect x='14' y='22' width='150' height='77' rx='8' fill='#20312a'/><rect x='202' y='22' width='150' height='77' rx='8' fill='#8e6935'/><rect x='390' y='22' width='150' height='77' rx='8' fill='#9f4939'/><rect x='578' y='22' width='168' height='77' rx='8' fill='#20312a'/><rect x='202' y='176' width='150' height='80' rx='8' fill='#5c6251'/><rect x='390' y='176' width='150' height='80' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>Quote 报价</text><text x='27' y='79'>read · v7</text><text x='215' y='53'>Reserve 预留</text><text x='215' y='79'>lease · opR</text><text x='403' y='53'>Purchase 购买</text><text x='403' y='79'>commit · opP</text><text x='591' y='53'>订单读回</text><text x='591' y='79'>effect · fields</text><text x='215' y='207'>释放预留</text><text x='215' y='233'>compensate</text><text x='403' y='207'>结果未知</text><text x='403' y='233'>reconcile opP</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M164 60H202'/><path d='M352 60H390'/><path d='M540 60H578'/><path d='M277 99V176'/><path d='M465 99V176'/></g></svg><figcaption>原创示意：跨工具链不能把补偿当时间倒流；每一节点都保留独立 effect ID、版本和明确的 unknown 分支。手机可横向滑动。</figcaption></figure>
+      <h3>1. 将计划冻结为可比较的效果合同</h3><p>计划记录 goalVersion、tool/schema/adapter version、规范化参数与已展开默认值、报价/库存/批准 revision、预期效果、每步 operation ID 和允许的替代方案。批准者看到的是“从 A 买 1 箱 P，标准配送，最高总价 100 美元”，不是 quantity=1。合同 hash 绑定最终执行含义；货币精度、税费范围与时区也要固定。这样 v2 的加急默认即使 JSON 仍合法，也会使 canonical effect 不同。</p>
+      <h3>2. 用旧调用重放做迁移门</h3><p>在无真实副作用的 fake owner 上重放代表性 v1 调用，经 v2 parser、默认展开、adapter 和结果解码，比较规范化效果、错误分类和后置条件。对“字段新增但默认改变”“单位仍是整数却从件变箱”“accepted 改为 pending”等 mutant 必须失败。若仅改变内部实现且效果与错误语义保持等价，可兼容；否则 pin v1 到旧任务或 hold、重新编译并重新批准，不能自动把旧 JSON 强塞 v2。</p>
+      <h3>3. 给 quote→reserve→purchase 设状态转移</h3><p>quote 是观察，带价格范围、有效期与版本；reserve 产生库存占用及 opR/lease，不是已购买；purchase 需要当前 quote、未过期 reservation、用户批准和资源侧权限，产生 opP 或明确拒绝；verify 从订单服务核对数量、仓库、总价与状态。若任一前置条件 unknown，停在该边，不把下一步发给模型靠措辞修补。每个状态只允许明确的后继动作，避免 reserve 被当成功终态。</p>
+      <h3>4. 处理部分失败和结果未知</h3><p>reserve 已成功而 purchase 明确拒绝时，可请求 release reservation，并读回释放是否成功。purchase 超时不是明确失败：先用 opP 查询订单与费用，确认未提交后才考虑重试或释放；若资源不提供去重和读回，状态保持 outcome_unknown 并交人工。重复 purchase 可能生成两个订单。补偿也可能失败、超时或被另一个流程抢占，须有自己的 operation ID 与追查 owner。</p>
+      <h3>5. 不把补偿当完全回滚</h3><p>释放预留可能恢复可售库存，却不能保证客户通知、付款授权或价格变化都回到原状。若 purchase 已提交，取消订单与退款是新的有条件效果，可能有手续费或不可撤销消息。设计前先标每步 read-only、可撤销、可补偿或不可逆，再决定顺序：优先廉价可逆检查，把高损失提交放在最后。没有跨工具原子事务时，报告 partial、compensating 或 unknown，而非虚构 all-or-nothing。</p>
+      <h3>6. 以整条链的负例验收发布</h3><p>注入包装率 12→10、warehouse 默认 A→B、币种单位 USD→cents、报价过期、reserve accepted 但 purchase rejected、purchase 已成功却丢回调、重复通知、结果 decoder 变更。评测既检查旧调用是否被 hold，也检查用户目标、批准 digest、最终订单和费用、库存占用与补偿账本；不只看单工具 schema pass。测试资源使用模拟 sink，绝不靠真实采购复现。</p>
+      <p>每个失败注入都保留源输入、版本向量、规范化动作、operation ID 和资源状态前后快照，方便定位是哪条组合边失效。若 v2 只在标准配送样本通过，而加急或免税客户未覆盖，兼容结论必须限定到已测切片；不能因最常见 happy path 绿色就让所有在途计划静默升级。</p>
+      <pre><code>plan = pin(typed_goal, contract_versions, expanded_defaults)
+if not compatible(plan, current_tool_contracts): hold_and_reapprove()
+quote = read_quote(); reserve = reserve_once(quote, plan)
+purchase = commit_if_preconditions(reserve, plan, operation_id)
+if purchase == UNKNOWN: reconcile_order_before_retry()
+if purchase == REJECTED: release_and_verify_reservation()
+return verify_order_charge_stock_and_report_partial_state()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：逐边可接，整链才可执行</h2></header>
+        <div class="section-copy"><p>对每个工具动作 Aᵢ 写 <code>{Pᵢ} Aᵢ {Qᵢ}</code>：Pᵢ 是前置条件，Qᵢ 是动作成功且资源侧确认后的后置条件。若要把 Aᵢ 接到 Aᵢ₊₁，需证明 <code>Qᵢ ⇒ Pᵢ₊₁</code>。例如 reserve 的 Q 不能只写“HTTP 200”，必须写 opR 已占住 P/A 的 1 箱、租约未过期，才可能满足 purchase 的 P。若 reserve 只返回 accepted/pending，Q 尚未成立；把它接到 purchase 是状态机错误。这个 Hoare 式写法是工程检查框架，实际状态取决于资源合同。</p>
+      <p>版本兼容应比较语义函数：<code>Effect_v1(a)=Effect_v2(a)</code> 只在同一规范化输入 a、相同业务前提和可观测字段下成立。Effect 包含商品、数量/单位、仓库、配送、总价范围、副作用与错误分支；v2 改默认值即可能不等。相等不是“响应 JSON 形状一样”，也不是只比总金额。若两版本无法在同一前提下运行，结果是 unsupported，不是兼容。</p>
+      <p>补偿 C 对已提交动作 A 也不一定满足 <code>C(A(s))=s</code>。s 是执行前系统状态；补偿可能只恢复库存数量，已发通知、费用和审计记录仍在，因而等式在全状态上不成立。可声明一个较窄的业务目标，例如“可售库存恢复且未产生最终订单”，并由资源侧读回核验。工程意义是补偿合同与原动作一样需要前置条件、效果和失败状态。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>计划与目录：</strong>tool catalog 不仅存参数 schema，还要存效果类型、默认值版本、价格/单位基准、前后置条件、错误语义与资源读回能力。Agent 计划 pin 这些语义，不把旧工具名当永久保证。</p>
+      <p><strong>运行与经济性：</strong>报价、预留和购买的分离增加调用与等待，却让预算、库存与权限在高损失提交前可验证。保留 reservation lease 与 op ID，能在失败后精确释放；盲目“自动修复”反而可能制造重复订单或长期占库。</p>
+      <p><strong>发布评测：</strong>逐工具测试证明局部解析，跨工具 mutant 测试证明组合门会发现版本与效果变化。最终报告按 whole-task 统计用户目标是否满足、是否多买、是否越预算、是否留下未释放预留和未知订单，而不是把每个 HTTP 200 当一次成功。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>版本 pin 过久：</strong>旧工具可能被撤销或不再符合政策。pin 是防静默换义，不是永远执行旧版的许可；不兼容时 hold 并重新批准。</p>
+      <p><strong>等价判断过窄：</strong>只比 quantity 和价格，会漏配送、税、通知或租约语义。兼容矩阵须覆盖实际可观察效果与错误分支，无法观察的项标 unknown。</p>
+      <p><strong>补偿幻觉：</strong>release reservation 不保证 purchase 没提交；refund 不撤回通知。跨系统无共同事务时没有真正一键 rollback；已发生效果保留独立账本。</p>
+      <p><strong>超时与去重：</strong>purchase timeout 后立即重发，可能重复下单。若服务不支持按 opP 读回或明确去重，系统必须保留 unknown、停止后续效果并移交追查。</p>
+      <p><strong>测试样本偏窄：</strong>只有正常 happy path 会漏默认值突变、accepted/pending 错读和 release 失败。负例要按状态机边注入，并核对真实模拟资源状态，不能只断言模型说了“会谨慎”。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>旧 JSON 在新工具上通过校验，不代表默认值、单位、费用与副作用仍等价；计划须 pin 语义版本并重编译。</li><li>quote、reserve、purchase 的后置条件要能满足下一步前提；accepted/pending 不等于已预留或已购买。</li><li>明确失败可尝试补偿并验结果；超时未知先按 operation ID 对账，不能盲重试或假装全回滚。</li><li>跨工具负例和资源侧订单/库存/费用读回，才是整条 Agent 计划的发布证据。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>来源与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://spec.openapis.org/oas/v3.1.1.html'>OpenAPI Specification 3.1.1</a> — 规范，描述操作/参数/响应结构，不保证跨版本业务效果等价。</li><li><a href='https://json-schema.org/draft/2020-12/json-schema-validation'>JSON Schema 2020-12 Validation</a> — 规范，定义局部验证与 default 注解，不为跨工具状态机作证明。</li><li><a href='https://www.cs.cmu.edu/~crary/819-f09/Hoare69.pdf'>Hoare, An Axiomatic Basis for Computer Programming</a> — 原始论文，提供前置/后置条件的形式思路。</li><li><a href='https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf'>Garcia-Molina 与 Salem，Sagas</a> — 原始论文的可访问副本，提供长事务与补偿动作的概念背景。</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9110'>IETF RFC 9110, HTTP Semantics</a> — 规范，界定协议层 safe/idempotent 语义，不替代采购业务去重合同。</li><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a> — 规范，提供实体、活动及派生关系的表示框架。</li></ul><p>链接和标题于 2026-12-09 核验。采购版本、默认值、补偿状态机和负例是编辑性假设案例，不描述任何当前采购 API 行为。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>专题收束与下一站</h2></header>
+        <div class="section-copy"><p><strong>本专题已讲完：</strong>1/2 把“恰好 3 件、A 仓库、预算 30”编译成带量纲目标，发现整箱工具无法满足，展开默认值后才绑定批准，并区分库存、报价、预留和购买。2/2 在用户改为 1 箱后 pin 语义版本、比较 v1/v2 规范化效果，串接前后置条件，处理预留成功而购买失败或未知的分支，明确补偿不是回滚，再以订单/库存/费用读回验收。两篇共同回答：跨工具正确性来自组合后的业务效果合同，不来自每个工具都说 schema-valid。</p><p><strong>尚未讲完：</strong>本专题的量纲、默认值、版本与效果链已闭合。具体服务的包装率、定价、去重、事务支持和补偿能力需按真实 API 核验，本文不填入虚构值。</p><p><strong>下一篇起点：</strong>回到系统路线，选择独立问题：当 Agent 的工具目录和能力在运行中动态变化，如何在长任务里稳定选择工具并检测“同名不同义”的目录漂移？明天不续讲本专题。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Agent Tool Semantic Composition Internals · Part 2 of 2</p>
+      <h1>The Tool Was Upgraded and the JSON Still Validates. Can the Agent Run Its Old Plan?</h1>
+      <p class="dek">Carry typed intent and expanded defaults through contract-version changes, quote→reserve→purchase sequencing, partial failure, and compensation. Validate the whole chain with order readback and injected contract mutations.</p>
+      <div class="issue-meta"><span>2026-12-09</span><span>20 min read</span><span>Tool contract evolution / Effect sequencing / Sagas / Compensation / End-to-end evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>Yesterday the user wanted exactly 3 pieces of P from warehouse A for at most USD 30. A case-only purchase API could not meet that goal, so the agent stopped. The user now explicitly changes the goal to one case from A for at most USD 100. The quote is USD 80. The agent pins purchase-tool v1 arguments and defaults and reserves one case. Before execution the tool upgrades to v2: old JSON still validates, standard delivery becomes expedited by default, and price coverage changes. The purchase request times out while the reservation holds stock. If the agent relies on schema validity and either resends or automatically releases the reservation, it may produce an effect different from approval.</p>
+      <p><strong>Today's proposition:</strong> a cross-tool plan is a versioned sequence of effects, not reusable JSON strings. Each step needs preconditions, committed effects, postconditions, and failure or unknown branches. An upgrade requires comparison of canonical effects, not only parsing of old arguments. A partial failure may trigger a compensating action; it does not reverse time for mail, payment, or inventory occupancy. Accept the whole user goal through resource-side reads of order, reservation, and charges.</p>
+      <p>This closes Agent Tool Semantic Composition Internals 2/2. It inherits yesterday's units, pack rates, entities, and expanded defaults. This part treats versions and execution state. Earlier issues covered generic single-tool retry and authorization races; the focus here is effect semantics of the composed chain.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Connect typed intent to a versioned state machine</h2></header>
+        <div class="section-copy"><p>Part 1 compiled the user goal into typed intent: P, one case, A, USD 100 budget, acceptable delivery mode, and exactness. Now pin each edge's tool contract version. Quote specifies which charges price includes. Reserve states whether stock is actually occupied and when its lease ends. Purchase distinguishes order creation from request acceptance. Verify names the authoritative resource for the final state. OpenAPI and JSON Schema describe structure and some constraints; neither alone proves that identical arguments have identical effects across versions.</p>
+      <p>Hoare-style preconditions and postconditions give a framework for composing tools. Sagas research decomposes a long transaction into steps with compensation, but a compensation is a new effect, not a global database rollback. HTTP Semantics defines safe and idempotent methods at the protocol level; concrete reserve and purchase effects, deduplication, and timeout recovery remain service contracts. W3C PROV-DM can express derivation among quote, reservation, order, and source inputs. We borrow these concepts for agent plans; no standard automatically defines this purchasing state machine.</p>
+      <p>The important change is semantic recompilation before execution. The old plan's unit=case, warehouse=A, delivery=standard, quote v7, reservation opR, and approval digest form one premise bundle. Even a v2 change limited to an optional field can alter default delivery and fees. If the effect changes, old approval no longer applies. Keeping a tool name constant does not hide a semantic break.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Six control points for migration and execution</h2></header>
+        <div class="section-copy"><figure class='diagram'><svg viewBox='0 0 760 280' role='img' aria-labelledby='seq-en-title seq-en-desc'><title id='seq-en-title'>Effect state machine for quote, reserve, purchase, and compensation</title><desc id='seq-en-desc'>Under pinned contract versions the agent obtains a quote, reserves one case, conditionally purchases, and reads back the order. A confirmed purchase failure after reservation may lead to release. An unknown purchase outcome requires reconciliation by operation ID before release or retry. A version change may keep old arguments syntactically valid while changing their effect.</desc><rect x='14' y='22' width='150' height='77' rx='8' fill='#20312a'/><rect x='202' y='22' width='150' height='77' rx='8' fill='#8e6935'/><rect x='390' y='22' width='150' height='77' rx='8' fill='#9f4939'/><rect x='578' y='22' width='168' height='77' rx='8' fill='#20312a'/><rect x='202' y='176' width='150' height='80' rx='8' fill='#5c6251'/><rect x='390' y='176' width='150' height='80' rx='8' fill='#5c6251'/><g fill='#fff' font-family='sans-serif' font-size='15'><text x='27' y='53'>Quote</text><text x='27' y='79'>read · v7</text><text x='215' y='53'>Reserve</text><text x='215' y='79'>lease · opR</text><text x='403' y='53'>Purchase</text><text x='403' y='79'>commit · opP</text><text x='591' y='53'>Order readback</text><text x='591' y='79'>effect · fields</text><text x='215' y='207'>Release reserve</text><text x='215' y='233'>compensate</text><text x='403' y='207'>Unknown outcome</text><text x='403' y='233'>reconcile opP</text></g><g stroke='#8b7b68' stroke-width='3' fill='none'><path d='M164 60H202'/><path d='M352 60H390'/><path d='M540 60H578'/><path d='M277 99V176'/><path d='M465 99V176'/></g></svg><figcaption>Original explanatory illustration: compensation across tools is not time reversal. Each node keeps its own effect ID, version, and explicit unknown branch. Scroll horizontally on mobile.</figcaption></figure>
+      <h3>1. Freeze a comparable effect contract</h3><p>The plan records goalVersion, tool/schema/adapter versions, canonical arguments and expanded defaults, quote/stock/approval revisions, expected effects, each operation ID, and permitted alternatives. The approver sees “buy one case of P from A with standard delivery for at most USD 100,” not quantity=1. A contract digest binds executable meaning; money precision, tax scope, and time zone belong in it. The v2 expedited default then changes the canonical effect even if JSON still validates.</p>
+      <h3>2. Gate migration by replaying old calls</h3><p>Against a fake owner with no real effects, replay representative v1 calls through the v2 parser, default expansion, adapter, and result decoder. Compare canonical effects, error taxonomy, and postconditions. Mutants such as “new optional field changes default,” “integer changes meaning from pieces to cases,” and “accepted becomes pending” must fail compatibility. An implementation-only change with equivalent effect and error semantics may pass. Otherwise pin v1 for old tasks or hold, recompile, and seek renewed approval; do not silently feed old JSON to v2.</p>
+      <h3>3. Give quote→reserve→purchase explicit transitions</h3><p>Quote is an observation with price scope, validity interval, and version. Reserve creates stock occupancy and opR with a lease; it is not purchase. Purchase requires a current quote, unexpired reservation, user approval, and owner-side authority, then produces opP or a definite rejection. Verify checks quantity, warehouse, total, and state at the order service. If any precondition is unknown, stop at that edge rather than asking the model to repair it with prose. Each state has defined successors; reserve cannot masquerade as a successful terminal state.</p>
+      <h3>4. Handle partial failure and unknown outcomes</h3><p>If reserve succeeds and purchase definitely rejects, request reservation release and read back whether release succeeded. A purchase timeout is not a definite failure: query order and charges by opP before considering retry or release. Without resource deduplication and readback, keep outcome_unknown and assign human reconciliation. Repeated purchase might create two orders. Compensation can also fail, time out, or race another process; give it its own operation ID and owner.</p>
+      <h3>5. Do not equate compensation with complete rollback</h3><p>Releasing stock may restore sellable inventory without undoing a customer notification, payment authorization, or changed price. After purchase commits, cancellation and refund are new conditional effects, perhaps with fees or irreversible messages. Classify each step as read-only, reversible, compensatable, or irreversible before sequencing. Prefer cheap reversible checks first and high-loss commit last. Without a cross-tool atomic transaction, report partial, compensating, or unknown states rather than inventing all-or-nothing behavior.</p>
+      <h3>6. Accept the whole chain with negative cases</h3><p>Inject pack rate 12→10, warehouse default A→B, currency representation USD→cents, expired quote, reserve accepted but purchase rejected, purchase committed with callback lost, duplicate notification, and result-decoder change. Test not only that old calls are held when necessary but that user goal, approval digest, final order and charges, stock occupancy, and compensation ledger agree. One tool's schema pass is not the gate. Use simulated sinks, never real purchases to reproduce failure.</p>
+      <p>For each injected failure preserve source inputs, version vector, canonical action, operation IDs, and resource state before and after the run. This locates the composition edge that broke. If v2 passes only standard-delivery cases while expedited or tax-exempt customers are untested, the compatibility claim must name that support boundary. A green common happy path does not authorize silent migration of every in-flight plan. Report task-level pass and failure states by variant, including whether the system safely stopped, rather than only parser success or model willingness to retry.</p>
+      <pre><code>plan = pin(typed_goal, contract_versions, expanded_defaults)
+if not compatible(plan, current_tool_contracts): hold_and_reapprove()
+quote = read_quote(); reserve = reserve_once(quote, plan)
+purchase = commit_if_preconditions(reserve, plan, operation_id)
+if purchase == UNKNOWN: reconcile_order_before_retry()
+if purchase == REJECTED: release_and_verify_reservation()
+return verify_order_charge_stock_and_report_partial_state()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: compose transitions, then verify the chain</h2></header>
+        <div class="section-copy"><p>For each tool action Aᵢ write <code>{Pᵢ} Aᵢ {Qᵢ}</code>. Pᵢ is its precondition; Qᵢ is its postcondition after confirmed resource-side success. To compose Aᵢ with Aᵢ₊₁, establish <code>Qᵢ ⇒ Pᵢ₊₁</code>. A reserve Q cannot merely say “HTTP 200.” It needs opR holding one case of P at A with an unexpired lease to meet purchase P. If reserve returned only accepted or pending, Q is not established, so proceeding to purchase is a state-machine error. Hoare notation supplies an engineering check; actual states depend on owner contracts.</p>
+      <p>Version compatibility compares semantic functions: <code>Effect_v1(a)=Effect_v2(a)</code> only for the same canonical input a, business preconditions, and observable fields. Effect includes product, quantity and unit, warehouse, delivery, price scope, side effects, and error branches. A changed v2 default can violate equality. Matching response JSON shape or total price alone is not enough. When the versions cannot run under comparable premises, status is unsupported rather than compatible.</p>
+      <p>Nor does compensation C of committed action A necessarily satisfy <code>C(A(s))=s</code>. Here s is complete pre-action system state. Compensation may restore stock count while notification, fees, and audit records remain. The equality fails for full state. State a narrower business target, such as “sellable stock restored and no final order exists,” and verify it through resource readback. A compensation contract needs its own preconditions, effects, and failure states.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Plans and catalogs:</strong> tool catalogs need more than argument schemas: effect class, default version, price and unit basis, pre/postconditions, error semantics, and resource-readback capability. Agent plans pin these meanings, not a tool name assumed to remain stable forever.</p>
+      <p><strong>Runtime and economics:</strong> separate quote, reserve, and purchase calls add latency but allow budget, stock, and authority checks before the high-loss commit. Reservation lease and operation IDs support precise release after failure. Blind “auto-repair” can instead create duplicate orders or long-lived stock holds.</p>
+      <p><strong>Release evaluation:</strong> per-tool tests prove local parsing; cross-tool mutants show whether the composition gate detects version and effect changes. Whole-task reports count whether user intent was met, extra quantity bought, budget exceeded, reservations leaked, or orders left unknown. Every HTTP 200 is not an independent success.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Pinning forever:</strong> old tools may be revoked or violate new policy. A pin prevents silent reinterpretation; it is not permission to execute a deprecated version forever. Hold and renew approval when incompatible.</p>
+      <p><strong>Narrow equivalence:</strong> comparing quantity and price alone misses delivery, tax, notification, or lease semantics. The compatibility matrix covers observable effects and error branches; unobservable parts remain unknown.</p>
+      <p><strong>Imaginary compensation:</strong> releasing a reservation does not prove purchase never committed; refund cannot retract a notification. With no shared transaction there is no one-click rollback. Keep separate ledgers for effects that happened.</p>
+      <p><strong>Timeout and deduplication:</strong> immediately resending after purchase timeout may duplicate orders. Without readback by opP or an explicit deduplication contract, keep unknown, stop downstream effects, and assign reconciliation.</p>
+      <p><strong>Narrow test sample:</strong> a happy path misses changed defaults, accepted/pending confusion, and failed release. Inject negatives at state-machine edges and inspect actual simulated resource state, not the model saying “I will be careful.”</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>Old JSON validating against a new tool does not mean defaults, units, fees, and side effects stayed equivalent. Pin semantic versions and recompile.</li><li>Quote, reserve, and purchase postconditions must satisfy the next step's premise. Accepted or pending is not reserved or purchased.</li><li>Definite failure may trigger compensation with readback; unknown timeout needs operation-ID reconciliation before retry. Compensation is not full rollback.</li><li>Cross-tool negative cases and resource-side order, stock, and charge readback are the release evidence for the whole agent plan.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://spec.openapis.org/oas/v3.1.1.html'>OpenAPI Specification 3.1.1</a> — operation, parameter, and response structure, not cross-version business-effect equivalence.</li><li><a href='https://json-schema.org/draft/2020-12/json-schema-validation'>JSON Schema 2020-12 Validation</a> — local validation and default annotation, not proof of a cross-tool state machine.</li><li><a href='https://www.cs.cmu.edu/~crary/819-f09/Hoare69.pdf'>Hoare, An Axiomatic Basis for Computer Programming</a> — original precondition/postcondition formalism.</li><li><a href='https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf'>Garcia-Molina and Salem, Sagas</a> — accessible copy of the original long-transaction and compensation paper.</li><li><a href='https://datatracker.ietf.org/doc/html/rfc9110'>IETF RFC 9110, HTTP Semantics</a> — protocol-level safe/idempotent semantics, not a purchase deduplication contract.</li><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a> — representation framework for entities, activities, and derivation.</li></ul><p>Links and titles checked on 2026-12-09. Purchase versions, defaults, compensation state machine, and negative cases are editorial hypothetical examples, not current behavior of any purchasing API.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Series close and next stop</h2></header>
+        <div class="section-copy"><p><strong>Completed in this series:</strong> Part 1 compiled “exactly 3 pieces from A within USD 30” into a dimensioned goal, found a whole-case tool unable to meet it, expanded defaults before approval, and separated stock, quote, reserve, and purchase. Part 2 used the user's revised one-case goal to pin semantic versions, compare v1/v2 canonical effects, compose pre/postconditions, handle reserve success with purchase failure or unknown, distinguish compensation from rollback, and accept order, stock, and charge readbacks. Together the parts show that cross-tool correctness comes from a composed business-effect contract, not every tool being schema-valid.</p><p><strong>Still open:</strong> the dimension, default, version, and effect chain is complete for this series. Pack rates, pricing, deduplication, transaction support, and compensation capabilities of a real service require verification against its API and are not invented here.</p><p><strong>Next starting point:</strong> return to the systematic path with a separate question: as an agent's tool catalog and capabilities change during a long task, how can it select tools stably and detect catalog drift where a name keeps its spelling but changes meaning? This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-08.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">三个 Tool 的 JSON 都合法，Agent 为什么仍买错数量？</strong><strong data-nav-language="en" hidden>All Three Tool Calls Have Valid JSON. Why Did the Agent Buy the Wrong Quantity?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
