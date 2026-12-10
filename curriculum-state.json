@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-09",
-  "latestIssueDate": "2026-12-09",
+  "generatedAt": "2026-12-10",
+  "latestIssueDate": "2026-12-10",
   "completedTopics": [
     "agent-tool-contract-version-effect-sequencing-compensation-evaluation",
     "llm-agent-benchmark-contamination-training-runtime-adaptive-holdouts",
@@ -74,6 +74,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-10",
+      "topicId": "agent-dynamic-tool-catalog-selection-identity-drift",
+      "seriesId": "dynamic-tool-catalog-internals",
+      "part": 1,
+      "complete": false
+    },
     {
       "date": "2026-12-09",
       "topicId": "agent-tool-contract-version-effect-sequencing-compensation-evaluation",
@@ -677,5 +684,26 @@
       "complete": false
     }
   ],
-  "pendingSeries": null
+  "pendingSeries": {
+    "id": "dynamic-tool-catalog-internals",
+    "nextPart": 2,
+    "established": {
+      "zh": [
+        "长任务的工具选择是带资源主体、环境、授权视图、目录代际和效果合同的能力绑定，不只是 name 与 JSON",
+        "完整分页与快照代际记录变化；listChanged 是刷新线索，不是跨页原子性、必达语义通知或授权证明",
+        "按资源、效果、字段、新鲜度和当前权限硬筛选，再对可行候选排序；区分无候选、不可达和未知",
+        "descriptor digest 只能检测可见元数据漂移，后台行为与最终权限仍需资源侧重验"
+      ],
+      "en": [
+        "A durable tool choice binds resource owner, environment, authorized view, catalog generation, and effect contract rather than name and JSON alone",
+        "Complete pagination and snapshot generations trace change; listChanged is a refresh hint, not cross-page atomicity, guaranteed semantic notice, or authorization",
+        "Hard-filter by resource, effect, fields, freshness, and current authority before ranking feasible candidates; separate no match, unavailable, and unknown",
+        "A descriptor digest detects visible metadata drift only; backend behavior and final authority need resource-side revalidation"
+      ]
+    },
+    "next": {
+      "zh": "Dynamic Tool Catalog Internals 2/2：从 INC-42 生产服务在调用前断线、备用服务数据延迟出发，讲调用瞬间重验、受限替代、条件执行和漂移评测。",
+      "en": "Dynamic Tool Catalog Internals 2/2: start with INC-42 production disconnecting just before dispatch and a delayed backup, then examine dispatch-time revalidation, bounded substitution, conditional execution, and drift evaluation."
+    }
+  }
 }

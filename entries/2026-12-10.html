@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>Tool 名称没变，长任务中的 Agent 为什么会换错能力？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Dynamic Tool Catalog Internals · 第 1/2 篇</p>
+      <h1>Tool 名称没变，长任务中的 Agent 为什么会换错能力？</h1>
+      <p class="dek">从 MCP 的动态 tools/list 进入长任务的选择稳定性：区分显示名称、会话身份、合同摘要与授权视图；让 Agent 绑定可重验的能力，而非缓存一个字符串。</p>
+      <div class="issue-meta"><span>2026-12-10</span><span>约 20 分钟</span><span>MCP / Dynamic discovery / Tool identity / Catalog snapshots / Capability drift</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>一个 Agent 用半小时调查生产事故 INC-42。第一轮目录中，生产事件服务提供 <code>get_incident</code>，可读到当前严重级别、更新时间和资源 revision；另一个归档服务也提供同名工具，返回昨日的摘要。Agent 起初选对了生产服务，中途暂停。恢复时生产连接重建，目录刷新；旧的名称还在，模型看见的参数 schema 也一样，但当前候选可能已经换成归档工具，或同一服务把结果改成延迟缓存。若计划只记 <code>get_incident({id:"INC-42"})</code>，系统无法说明下一次调用到底是谁执行、读到何时的数据、是否仍能满足“当前生产状态”。</p>
+      <p><strong>今日命题：</strong>长任务中工具选择的单位不是名称，而是带会话来源、效果合同、数据新鲜度、授权视图和目录代际的能力绑定。目录变化需要产生新快照；旧计划在执行前要核对所需能力是否仍被同一主体以相容语义提供。重新检索出“看起来像”的工具并不等于安全迁移。最终判断还得落到效果拥有者的返回与资源状态，目录元数据不能自证服务行为。</p>
+      <p>9 月 25–26 日已讲 schema、MCP 发现与主机过滤；昨天完成跨工具效果合同。本期不重复“怎样列出工具”，而问：一个已做出的选择如何跨暂停、重连和目录刷新保持其身份？今天建立选择与绑定机制；下一篇处理调用瞬间的重验、替代与竞态。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>从 MCP 发现走到长任务选择</h2></header>
+        <div class="section-copy"><p><strong>规范事实：</strong>MCP 2025-11-25 的工具规范用 <code>tools/list</code> 发现工具，支持游标分页；<code>tools/call</code> 在一个连接上以 <code>name</code> 和 <code>arguments</code> 调用。服务器声明 <code>tools.listChanged</code> 时，应在可用工具列表变化时发送 <code>notifications/tools/list_changed</code>。这给了刷新信号，不给跨服务器的全局唯一名称，也不保证每次行为变化都伴随通知。工具定义的 name 是该服务器提供的标识，description、schema 与注解仍是服务器提供的元数据。</p>
+      <p><strong>编辑设计：</strong>主机把这些会话内的名字映射到自己的持久身份，例如已批准配置的服务器实例、连接安全主体、工具名和服务合同版本。一个 reconnect 后的 transport session ID 不能独自作为持久身份：它会变；只用 URL 也不够，因为同一地址可能按凭据、租户或环境暴露不同能力。持久服务器配置与运行时会话需分别记录，再用授权主体和 policy revision 形成当前可见的目录视图。</p>
+      <p>这与昨天的效果合同衔接：用户要“当前生产事故状态”，而不是“一个 JSON 字段叫 severity”。候选工具至少要满足生产环境、权威资源、所需字段与可接受新鲜度。归档工具可帮助读历史，但不能代替当前状态读。所谓稳定选择不是把旧工具永远保留；它是让系统知道选择何时仍有根据、何时需要停止并重新求解。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：从候选目录到可重验绑定</h2></header>
+        <div class="section-copy"><h3>1. 将一次发现封成完整快照</h3><p>主机针对每个服务器会话读取 <code>tools/list</code> 的全部分页，校验条目并记录抓取时间、会话、主体和目录代际。不要取到第一页就发布“完整目录”；不要把各页跨版本拼成一个自称原子的结果。MCP 的游标能分页，但规范没有给主机跨页事务快照的保证。若读取中收到 listChanged 或会话重建，丢弃该轮或标记不一致并重取。对多个服务器，主机可发布一个由各服务快照组成的 generation vector；某个源断线时，标为 unavailable/unknown，不把旧列表伪装成当前可调用。</p>
+      <h3>2. 拆开四种常被混为一谈的标识</h3><p>显示标签用于人和模型阅读；会话内 <code>name</code> 用于 MCP 调用；<em>descriptor digest</em> 是主机对规范化的 schema、描述和注解做的变更探针；<em>semantic contract ID</em> 由资源拥有者或可信 adapter 管理，描述效果、输出字段、新鲜度、错误语义与版本。摘要变化可发现元数据变化，不能证明效果变化；摘要不变更不能证明后端没变。合同 ID 也不能只由不可信服务器自己说了算：高风险能力需要可信登记、探针或资源侧回执支持。运行中的绑定还包含环境、租户、授权主体和 policy revision，防止同名工具跨域复用。</p>
+      <h3>3. 先硬筛选，再做相关性排序</h3><p>Agent 从任务合同提取 required effect：读取生产 INC-42 的当前状态、严重级别、更新时间和资源 revision，最大可接受陈旧度例如 60 秒。主机先剔除环境不符、当前主体无权、缺关键字段、效果类型不对或新鲜度承诺不足的候选。剩余候选才用描述、示例或模型排序。把“生产权威读”和“昨日摘要”交给模型做纯语言相似度比较，模型即使选中一个名称相同的工具，也没满足业务前提。若硬约束后无候选，状态是 unsupported 或 temporarily unavailable；若凭据和目录状态未知，保留 unknown，不能推断整个系统没有这种能力。</p>
+      <h3>4. 把选择写入计划，而不是只写调用文本</h3><p>计划步骤保存 <code>goalVersion</code>、目录 generation vector、主机服务器 ID、会话绑定条件、MCP name、descriptor digest、semantic contract ID、principal/policy revision、required fields/freshness 和预期资源 revision。记录原候选集与排除原因，便于解释为何选 A 而没选 B。模型可以提出候选，但最终解析句柄由主机签发。下一轮模型上下文只暴露所需的少量候选与稳定别名；若目录变化，别名对应的绑定先失效，再决定是否生成新的别名，不在模型背后静默改指。</p>
+      <h3>5. 分类目录变化，而非一律重新规划</h3><p>新增一个无关工具不影响已绑定的生产读取；同名归档工具出现也不应劫持已选择的服务。目标绑定的 schema、合同或授权变更，需要停在该步骤；目标服务器短暂断线是 unavailable，不是自动改用归档；原工具被撤销是 forbidden 或 retired，也不应无限坚持旧版。若描述文本只改标点，descriptor digest 变化但已验证语义可相容；若描述未变而后台把 live 改 cache，仅靠目录 diff 发现不了。可将返回中的资源版本、生成时间和独立 owner readback 作为后验信号。兼容性判断只对明确的使用情境成立，不能由一次探针概括所有租户和字段。</p>
+      <h3>6. 执行前仍须核对</h3><p>在 dispatch 入口，主机重新读取当前授权视图与目标绑定状态：同一受信任资源主体、合同相容、所需字段/新鲜度仍满足、当前 policy 允许调用。通过才把会话内 name 与参数发给对应连接。这里的检查与远端执行之间仍有竞态；它只是本篇的绑定门，不替代资源拥有者在调用时重验权限、条件与 revision。下一篇展开这个竞态和安全替代。</p>
+      <pre><code>need = compile_required_effect(goal, step)
+view = atomic_catalog_view(principal, policy_revision)
+candidates = hard_filter(view, need)
+binding = host_resolve(rank(candidates), need, view.generation)
+persist(binding, rejected_candidates, goal_version)
+on_resume: if binding_changed_or_unknown(): hold_and_revalidate()
+before_dispatch: check_current_view(binding, need)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：选择是约束满足，不是名称匹配</h2></header>
+        <div class="section-copy"><p>令 <code>R</code> 为任务此步需要的效果集合，包含资源主体、环境、字段、新鲜度上限与允许副作用；<code>C_t</code> 是时间 t 在当前主体和政策下可见的目录。可选集合写成 <code>F_t={c∈C_t | authorized(c,t) ∧ covers(c,R) ∧ fresh(c)≤Δ}</code>。其中 c 是一个带身份的候选，而不是名称；authorized 在当前主体/政策下成立；covers 表示可信合同覆盖 R；fresh 是承诺或已测得的陈旧度，Δ 是任务能容忍的上限。任一关键项 unknown，不能把它当 true。工程上先求 F_t，再在其中按延迟、成本或质量排序；排名不能补救不满足硬约束的候选。</p>
+      <p>对已保存的绑定 b，恢复时要求 <code>bindOK(b,t')=sameOwner ∧ compatibleContract ∧ authorized ∧ requiredFreshness</code>。t' 是恢复或执行时刻；sameOwner 指可信资源主体与环境未被偷换；compatibleContract 仅针对 R 与允许的替代范围；authorized 和 requiredFreshness 重新评估当前状态。目录代际或摘要变了，不直接推出 bindOK=false，也不能直接推出 true，而是触发重验。若 F_t 原来只含生产服务，刷新后只含归档服务，选择相似度再高也不能让 covers 成立。</p>
+      <p>RFC 9110 的 validator/conditional request 展示了用版本条件避免把旧观察当当前状态的协议思想；这里借它解释资源 revision 与条件调用，<strong>不声称 MCP 的 tools/list 自带 ETag 或原子比较交换</strong>。真正的“读后再写”条件须由效果拥有者支持，并在调用时检查。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>计划持久化：</strong>只保存模型消息和工具 JSON，不足以恢复“为什么选这个工具”。任务记录应包含所需效果、被选绑定、目录代际、筛选理由与失效判定。这样 replay 能判断是模型选错、主机映射错，还是服务行为漂移。</p>
+      <p><strong>上下文与延迟：</strong>模型不必看到 200 个工具及其全部描述。主机可保留完整目录，以硬约束缩小工作集，再给模型少量带稳定别名的候选；每次 listChanged 都全量重算上下文会增加 token 和选择波动。增量重验只检查受影响的绑定，但必须能发现上游授权或语义变更。</p>
+      <p><strong>可观测性：</strong>记录 selection trace：目标要求、候选、拒绝原因、绑定句柄、目录变更、执行时重验结果与资源侧版本。把“没有候选”“当前不可达”“主体无权”和“结果不够新”分开统计，才知道需要补工具、修连接、改授权还是更新任务。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>把 hash 当保证：</strong>对描述与 schema 求摘要只能发现可见元数据变化。后台切到缓存、查询默认范围改变或 owner 作假，摘要可能不变。关键动作还需可信合同、结果 revision 与独立验证。</p>
+      <p><strong>过度固定：</strong>每次无关目录新增都暂停长任务，吞吐会崩。只让影响目标绑定、授权或所需效果的变化触发重验；已退休或被撤销的能力不能因 pin 而继续执行。</p>
+      <p><strong>过度替代：</strong>两个工具都叫 get_incident，甚至返回相同 JSON shape，也可能分别读生产与归档、当前与昨日数据。替代要按目标 R 验证资源主体、范围和新鲜度，不以名称、URL 或向量相似度决定。</p>
+      <p><strong>目录读取竞态：</strong>分页期间列表改变会拼出从未同时存在的候选集；通知可能延迟、丢失或服务器未声明。主机应在已知变化时重抓，给目录缓存有效期，并把“未能证明当前”保留为 unknown；不能把通知机制视为每次语义变化的可靠事件日志。</p>
+      <p><strong>授权视图泄漏：</strong>同一个目录缓存若被不同租户或凭据复用，模型可能看见不可用工具，甚至错误绑定到别人的资源。缓存键与快照必须含可信主体、租户和 policy revision；最终调用仍由效果拥有者授权。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ul><li>同名只是在一个 MCP 服务会话中可调用；长任务计划要保存主机解析出的能力绑定及其使用前提。</li><li>完整分页与目录代际使变化可追踪；通知是刷新线索，不是语义真相或授权凭证。</li><li>先按资源、效果、新鲜度和权限硬筛选，再对可行候选排序；无候选与 unknown 要分开。</li><li>目录摘要能发现可见漂移，不能证明后台行为稳定；执行前重验及资源侧证据仍必要。</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25：Tools</a>。规范事实：tools/list、游标分页、tools/call 会话内 name/arguments、listChanged 声明及通知、工具定义字段。本文未把通知描述成必达，也未把工具注解当授权。</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle'>MCP 2025-11-25：Lifecycle</a>。规范事实：初始化、协议版本与能力协商的会话背景；主机持久绑定方案是本文的工程设计。</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization'>MCP 2025-11-25：Authorization</a>。规范说明授权机制；“目录可见不等于此任务可执行”是本文面向 Agent 运行时的进一步门控判断。</li><li><a href='https://spec.openapis.org/oas/v3.1.1.html#operation-object'>OpenAPI 3.1.1：Operation Object</a>。operationId 的唯一性限于 API 描述语境；本文没有把同一拼写解释成跨服务业务等价。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8'>RFC 9110 §8.8：Validators</a> 与 <a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13'>§13：Conditional Requests</a>。借用版本条件的思想解释资源 revision；MCP tools/list 本身没有因此获得 ETag 语义。</li></ul>
+      <p>上述规范和文档在 2026-12-10 核对可访问。目录 generation vector、descriptor digest、semantic contract ID、硬筛选与绑定门均为本文编辑性架构建议，不是 MCP 内建字段或已验证的某个产品行为。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>今天讲完与下一篇起点</h2></header>
+        <div class="section-copy"><p><strong>今天已建立：</strong>从“当前生产事故状态”编译所需效果；完整读取动态目录并保存代际；区分显示标签、会话内 name、元数据摘要与可信语义合同；按资源、权限、字段和新鲜度硬筛选；将最终选择作为带主体/环境/政策的绑定写入长任务。目录改变时，分类影响并重验受影响步骤，而非让旧名字静默指向新能力。</p>
+      <p><strong>尚未讲完：</strong>绑定门与远端执行之间存在竞态；原服务断线后能否切换备用服务，需要具体等价证据；目录未变而服务行为变了，还需探针、资源侧读回和失败注入。今天的快照/摘要机制不会单独解决这些问题。</p>
+      <p><strong>下一篇起点：</strong>Dynamic Tool Catalog Internals 2/2 从 INC-42 的生产服务在调用前断线、备用服务声称同义但数据延迟开始，推导调用瞬间的 capability revalidation、受限替代、条件执行、不可证明时的 hold，以及目录漂移评测。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Dynamic Tool Catalog Internals · Part 1 of 2</p>
+      <h1>The Tool Name Has Not Changed. Why Did a Long-Running Agent Switch Capabilities?</h1>
+      <p class="dek">Start with dynamic MCP tools/list and examine stable selection across a long task. Separate display names, session identity, contract digests, and authorized views so an agent binds a revalidatable capability instead of caching a string.</p>
+      <div class="issue-meta"><span>2026-12-10</span><span>20 min read</span><span>MCP / Dynamic discovery / Tool identity / Catalog snapshots / Capability drift</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>An agent spends half an hour investigating production incident INC-42. In its first catalog, a production incident service exposes <code>get_incident</code> with current severity, update time, and resource revision. An archive service also exposes a tool with that name, returning yesterday's summary. The agent initially chooses production, then pauses. On resume, the production connection is rebuilt and the catalog refreshed. The old name remains and the parameter schema may still look identical, but the selected candidate may now be the archive tool. Alternatively, the same service may have changed its result to a delayed cache. A plan that stores only <code>get_incident({id:"INC-42"})</code> cannot say which owner will run the next call, how current its result will be, or whether it still satisfies “current production status.”</p>
+      <p><strong>Today's proposition:</strong> for a long-running task, the unit of tool selection is a capability binding with session provenance, effect contract, freshness requirement, authorized view, and catalog generation. A catalog change creates a new snapshot. Before an old plan executes, the host checks whether the needed capability is still supplied by the same owner with compatible meaning. Finding another tool that looks similar is not a safe migration by itself. Ultimately, resource-side responses and state determine behavior; catalog metadata cannot certify its own truth.</p>
+      <p>September 25–26 covered schemas, MCP discovery, and host filtering. Yesterday completed cross-tool effect contracts. This article asks a different question: how does a choice already made retain identity across pause, reconnect, and catalog refresh? Part 1 constructs selection and binding. Part 2 will address dispatch-time revalidation, substitution, and races.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>From MCP discovery to a durable choice</h2></header>
+        <div class="section-copy"><p><strong>Specification fact:</strong> MCP's 2025-11-25 tools specification uses <code>tools/list</code> to discover tools and supports cursor pagination. On a connection, <code>tools/call</code> invokes a tool by <code>name</code> and <code>arguments</code>. A server that declares <code>tools.listChanged</code> should send <code>notifications/tools/list_changed</code> when its available list changes. This is a refresh signal, not a globally unique name across servers, and it does not prove that every behavioral change will be notified. A tool's name identifies it within the offering server; its description, schema, and annotations are still metadata supplied by that server.</p>
+      <p><strong>Editorial design:</strong> the host maps session-local names onto durable identities: an approved server configuration, connection security principal, tool name, and owner contract version. A transport session ID alone is a poor durable identity because reconnection changes it. URL alone is insufficient because one endpoint may expose different capabilities under different credentials, tenants, or environments. Record persistent server configuration separately from the active session, then construct the current catalog view under a principal and policy revision.</p>
+      <p>This connects to yesterday's effect contract. The user needs “current production incident state,” not “JSON with a field called severity.” A candidate needs the production environment, authoritative resource, required fields, and acceptable freshness. The archive tool is useful for history but does not substitute for the live read. Stable selection does not mean keeping an old tool forever. It means knowing when a choice still has evidence and when the system must stop and resolve again.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: from a catalog to a revalidatable binding</h2></header>
+        <div class="section-copy"><h3>1. Seal discovery into a complete snapshot</h3><p>For each server session, the host reads every page of <code>tools/list</code>, validates entries, and records fetch time, session, principal, and catalog generation. It must not publish page one as a complete catalog or combine pages from changing versions while claiming an atomic result. MCP cursors paginate, but the protocol does not give the host a cross-page transaction snapshot. If listChanged arrives or the session reconnects during the read, discard that assembly or mark it inconsistent and refetch. Across servers, the host can publish a vector of per-server generations. If one source disconnects, mark it unavailable or unknown rather than pretending its old list is currently callable.</p>
+      <h3>2. Separate four identities that often collapse into one string</h3><p>A display label helps people and models read. The session-local <code>name</code> is what an MCP call uses. A <em>descriptor digest</em> over normalized schema, description, and annotations is a host-side change detector. A <em>semantic contract ID</em>, managed by the resource owner or a trusted adapter, describes effects, output fields, freshness, error meaning, and version. A changed digest detects metadata change, not necessarily effect change; an unchanged digest cannot prove that the backend is stable. A semantic ID must not rely solely on an untrusted server's assertion: higher-risk capabilities need trusted registration, probes, or owner-side receipts. The runtime binding also includes environment, tenant, principal, and policy revision so a same-name tool cannot cross domains unnoticed.</p>
+      <h3>3. Apply hard constraints before relevance ranking</h3><p>The agent compiles a required effect from its task contract: current status of production INC-42, severity, update time, resource revision, and perhaps at most 60 seconds of staleness. The host first excludes candidates with the wrong environment, no current authority for this principal, missing critical fields, wrong effect type, or inadequate freshness commitment. Only remaining candidates are ranked by description, examples, or a model. Putting an authoritative production read and yesterday's summary into a pure language-similarity contest does not establish the business precondition, even if the model selects a familiar name. If hard filtering leaves no candidate, record unsupported or temporarily unavailable. When credentials or catalog state are unknown, preserve unknown; absence from one view does not prove that the whole system lacks the capability.</p>
+      <h3>4. Persist the choice, not merely call text</h3><p>A plan step stores <code>goalVersion</code>, catalog generation vector, host server ID, session-binding conditions, MCP name, descriptor digest, semantic contract ID, principal/policy revision, required fields and freshness, and expected resource revision. Record the original candidate set and exclusion reasons to explain why A was chosen over B. A model may propose a candidate, but the host issues the final resolved handle. Expose a small working set with stable aliases to the model on the next turn. When the catalog changes, first invalidate the alias's old binding; decide whether a new alias may be issued. Do not silently repoint it behind the model's back.</p>
+      <h3>5. Classify catalog changes instead of replanning everything</h3><p>An unrelated new tool does not affect a bound production read; a same-name archive tool should not hijack the chosen service. A changed schema, semantic contract, or authorization for the bound target requires a hold at that step. A brief outage is unavailable, not automatic permission to use an archive. A withdrawn tool is forbidden or retired, not a reason to run a pinned old version forever. A punctuation-only description edit changes the descriptor digest but can be semantically compatible after review. A backend switch from live to cache with no descriptor change will evade catalog diff entirely. Resource version, generated timestamp, and independent owner readback are possible after-the-fact signals. Compatibility claims apply only to a declared use context; one probe cannot cover all tenants and fields.</p>
+      <h3>6. Recheck before dispatch</h3><p>At dispatch entry, the host checks the current authorized view and the target binding again: same trusted resource owner, compatible contract, required fields and freshness, and policy permitting the current principal. Only then does it send the session-local name and arguments on the selected connection. There remains a race between this check and remote execution. This is a binding gate, not a replacement for the resource owner to validate authorization, conditions, and revision at call time. Part 2 will examine that race and safe substitution.</p>
+      <pre><code>need = compile_required_effect(goal, step)
+view = atomic_catalog_view(principal, policy_revision)
+candidates = hard_filter(view, need)
+binding = host_resolve(rank(candidates), need, view.generation)
+persist(binding, rejected_candidates, goal_version)
+on_resume: if binding_changed_or_unknown(): hold_and_revalidate()
+before_dispatch: check_current_view(binding, need)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: selection is constrained matching</h2></header>
+        <div class="section-copy"><p>Let <code>R</code> be the effects required at this step: resource owner, environment, fields, freshness bound, and allowed side effects. Let <code>C_t</code> be the catalog visible to the current principal and policy at time t. The feasible set is <code>F_t={c∈C_t | authorized(c,t) ∧ covers(c,R) ∧ fresh(c)≤Δ}</code>. Candidate c has an identity, not merely a name. authorized is a current principal/policy decision. covers means a trusted contract satisfies R. fresh is promised or measured staleness; Δ is the task's maximum tolerated staleness. Unknown on a critical predicate is not true. The engineering order is to construct F_t first, then rank its members for latency, cost, or quality. A score cannot repair a failed hard constraint.</p>
+      <p>For a persisted binding b, require <code>bindOK(b,t')=sameOwner ∧ compatibleContract ∧ authorized ∧ requiredFreshness</code> at resume or execution time t'. sameOwner means the trusted resource principal and environment were not swapped. compatibleContract is scoped to R and permitted alternatives. The last two predicates are reevaluated now. A changed catalog generation or digest neither automatically proves nor disproves bindOK; it triggers revalidation. If the old feasible set contained only the production service and the new set only the archive, no similarity score can make covers true.</p>
+      <p>RFC 9110's validators and conditional requests illustrate a protocol technique for avoiding use of a stale observation. We borrow that idea to explain resource revisions and conditional calls; <strong>this does not mean MCP tools/list supplies an ETag or an atomic compare-and-swap</strong>. A real read-then-write condition needs support from the effect owner and must be checked when the call executes.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Durable plans:</strong> preserving model messages and tool JSON does not preserve why this tool was selected. A task record needs required effects, resolved binding, catalog generation, filtering rationale, and invalidation result. Replay can then distinguish a model selection error, host remapping error, and service behavior drift.</p>
+      <p><strong>Context and latency:</strong> the model need not see 200 complete tool descriptions. The host can retain the full catalog, narrow it with hard constraints, and expose a small set with stable aliases. Rebuilding the entire model context on every listChanged adds tokens and selection churn. Incremental revalidation checks affected bindings, while still catching upstream authority or semantic changes.</p>
+      <p><strong>Observability:</strong> retain a selection trace of task requirements, candidates, rejection reasons, binding handle, catalog changes, dispatch check, and resource-side version. Count “no matching capability,” “temporarily unreachable,” “principal denied,” and “result too stale” separately. Those states call for different repairs: add a tool, restore connectivity, change authorization through proper channels, or request a fresher observation.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Hash as proof:</strong> a digest over descriptions and schemas detects visible metadata changes. A backend switch to cache, a changed default query range, or a dishonest owner can leave the digest unchanged. Important actions need trusted contracts, result revisions, and independent verification.</p>
+      <p><strong>Over-pinning:</strong> pausing a long task for every unrelated catalog addition destroys throughput. Revalidate only changes that affect the binding, authority, or required effect. A retired or revoked capability cannot execute merely because the plan pinned it.</p>
+      <p><strong>Over-substitution:</strong> two tools named get_incident may even return identical JSON shapes while reading production versus archive or current versus yesterday's data. Substitution is judged against R's resource owner, scope, and freshness, not name, URL, or embedding similarity.</p>
+      <p><strong>Catalog-read race:</strong> a list changing between pages can create a candidate set that never existed at once. Notifications can be delayed, lost, or not declared by the server. Refetch on known changes, give catalog caches a validity interval, and preserve unknown when current state cannot be proved. The notification mechanism is not an authoritative event log for every semantic change.</p>
+      <p><strong>Authorization-view leak:</strong> reusing one catalog cache across tenants or credentials can expose inapplicable tools to the model and bind calls to another principal's resources. Key snapshots by trusted principal, tenant, and policy revision. The effect owner still authorizes the eventual call.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ul><li>A name is callable within an MCP server session. A durable plan preserves the host-resolved capability binding and its premises.</li><li>Complete pagination and catalog generations make change traceable. Notifications prompt refresh; they are neither semantic truth nor authorization.</li><li>Filter by resource, effect, freshness, and authority before ranking feasible candidates. Keep no match separate from unknown.</li><li>A descriptor digest catches visible drift but cannot prove backend stability. Revalidation and resource-side evidence remain necessary.</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25: Tools</a>. Specification evidence for tools/list, cursor pagination, tools/call with session-local name and arguments, listChanged declaration and notification, and tool definition fields. The notification is not presented as guaranteed delivery or as authorization.</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle'>MCP 2025-11-25: Lifecycle</a>. Specification evidence for initialization, protocol-version negotiation, and the session context. Durable host binding is this article's design proposal.</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization'>MCP 2025-11-25: Authorization</a>. The specification describes authorization mechanisms; the task-level gate that separates catalog visibility from executable authority is an additional agent-runtime judgment here.</li><li><a href='https://spec.openapis.org/oas/v3.1.1.html#operation-object'>OpenAPI 3.1.1: Operation Object</a>. An operationId's uniqueness has an API-description scope; matching spelling is not cross-service business equivalence.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8'>RFC 9110 §8.8: Validators</a> and <a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13'>§13: Conditional Requests</a>. We borrow version conditions to explain resource revisions; this gives no ETag semantics to MCP tools/list.</li></ul>
+      <p>These specification and document links were checked for accessibility on 2026-12-10. Catalog generation vectors, descriptor digests, semantic contract IDs, hard filtering, and binding gates are editorial architecture proposals, not built-in MCP fields or verified behavior of a particular product.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>What is complete and where we continue</h2></header>
+        <div class="section-copy"><p><strong>Established today:</strong> compile “current production incident state” into a required effect; read a complete dynamic catalog and retain generations; distinguish display label, session-local name, metadata digest, and trusted semantic contract; hard-filter on resource, authority, fields, and freshness; persist the chosen capability as a binding with principal, environment, and policy. Classify catalog changes and revalidate affected steps instead of silently pointing an old name at a new capability.</p>
+      <p><strong>Still open:</strong> a race remains between the binding check and remote execution. Switching to a backup after the original service disconnects needs concrete evidence of equivalence. Behavioral change with no catalog change requires probes, resource-side readback, and failure injection. Today's snapshot and digest scheme cannot solve those problems alone.</p>
+      <p><strong>Next starting point:</strong> Dynamic Tool Catalog Internals 2/2 begins when INC-42's production service disconnects just before a call and a backup claims equivalent meaning but has delayed data. We will derive dispatch-time capability revalidation, bounded substitution, conditional execution, a hold when equivalence cannot be proved, and catalog-drift evaluation.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-09.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">Tool 升级后 JSON 仍合法，Agent 的旧计划还能执行吗？</strong><strong data-nav-language="en" hidden>The Tool Was Upgraded and the JSON Still Validates. Can the Agent Run Its Old Plan?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
