@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>主工具断线后，Agent 能把调用切给备用 Tool 吗？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Dynamic Tool Catalog Internals · 第 2/2 篇</p>
+      <h1>主工具断线后，Agent 能把调用切给备用 Tool 吗？</h1>
+      <p class="dek">从 INC-42 当前状态读取的失效绑定出发，推导调用瞬间重验、目标相对的替代证明、资源侧条件执行与目录漂移故障注入。</p>
+      <div class="issue-meta"><span>2026-12-11</span><span>约 20 分钟</span><span>Capability revalidation / Tool substitution / TOCTOU / Freshness / Agent evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>昨天，调查 INC-42 的 Agent 把“读取当前生产严重级别，陈旧不超过 60 秒”绑定到生产服务。现在任务恢复，计划即将调用时主服务断线。备用服务也有 <code>get_incident</code>，同样的输入和输出字段，却每五分钟复制一次数据。它最近返回的 <code>asOf</code> 是五分钟前。若 Agent 为了继续任务而悄悄切换，它可能把已经降级为 Sev 1 的事故报告成旧的 Sev 2；若一律停机，它又会丢掉备用服务可以安全承担的历史对比子任务。</p>
+      <p><strong>今日命题：</strong>替代能力必须相对于当前任务的必需效果证明，而不是相对于工具名、JSON 形状或目录排名。执行入口要重验绑定、授权、来源和新鲜度；证明失败时保留“当前状态未知”，可以提供带时间戳的最后已知信息，但不能将其当当前结论。即便主机在发出调用前检查成功，远端服务状态仍可能在检查与执行之间变化；资源拥有者须在调用时执行条件与权限检查，返回可核对的版本或失败状态。</p>
+      <p>本期完成 Dynamic Tool Catalog Internals 2/2。上篇解决“选择是什么、如何在目录变化中保存身份”；本篇解决“已选能力失效后，何时能调用、何时能替换、怎样证明没有把旧数据写成新事实”。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>承接绑定，但把判断移到调用边界</h2></header>
+        <div class="section-copy"><p>上篇保存的绑定包含受信任资源主体、环境、工具名、语义合同、目录代际、调用主体和所需字段/新鲜度。它是一条可重验的计划引用，不是永久通行证。MCP 的 <code>tools/list</code> 与 listChanged 提供发现和刷新信号，<code>tools/call</code> 在具体连接上按 name 调用；规范没有替 Agent 证明两个服务器业务等价，也没有通用的“调用时比较资源 revision”字段。以下重验与替代门是运行时设计，不是 MCP 自动行为。</p>
+      <p>将任务拆成两条不同需求：A 是“当前生产严重级别，≤60 秒旧”，B 是“过去一小时状态变化趋势，可接受 ≤10 分钟复制延迟”。同一个备用工具对 B 可能合格，对 A 不合格。Agent 不应把 A 自动改写成 B；若用户只要 A，则必须报告无法确认当前状态。若任务原本包含 B，可继续 B 并标出来源和时间。这样的细分使“停”与“继续”有明确语义，而不是按工具可用性临时改变用户目标。</p>
+      <p>HTTP RFC 9110 的条件请求和 RFC 9111 的缓存语义提供理解 revision、freshness 与条件执行的参考。它们只在所用资源 API 实际提供对应机制时成立；本文的 MCP 包装层没有因此自动继承 HTTP 的 ETag、Age 或原子性。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：重验、替代、条件调用、验收</h2></header>
+        <div class="section-copy"><h3>1. 将断线分类为绑定失效，而非新选择</h3><p>调度器取出计划步骤及上篇保存的 binding，检查当前连接、目录代际、调用主体、policy revision 与资源合同。主服务断线说明原绑定 presently unavailable；并不说明它被永久撤销，也不说明备用工具获准。重连后仍需确认服务器配置、凭据、租户和目标 tool 的合同相容。若出现 listChanged，只重验受影响步骤，保持未执行计划的来源记录。Agent 不应凭模型上下文里旧名称直接发送 call。</p>
+      <h3>2. 将候选替代变成 proof obligation</h3><p>运行时为每个任务需求建立 required effect：权威数据源、环境、字段解释、最大延迟、副作用类别和授权范围。备用服务的合同与运行证据必须覆盖这些条件。对 A，五分钟复制延迟超出 60 秒上限，判不合格；对 B，若复制延迟上界有可信监测、字段语义一致且本次 <code>asOf</code> 落在十分钟内，可作为历史趋势来源。相容性是单向的：能做 A 的实时工具通常也可能做 B，但能做 B 的归档工具不一定能做 A；即使都符合字段，资源 owner 不同还需确认同一事件 ID 映射。若备用承诺的复制延迟未知，不能把“也许很新”当满足。</p>
+      <h3>3. 区分目录声明、运行证明与实际观察</h3><p>备用服务的 description 或 readOnly 注解只是服务声明。可信 adapter 可登记生产数据的复制关系、最大延迟与字段映射；监测可持续测量复制 lag；本次响应还须携带源、<code>asOf</code>、revision 和完整性标记。三者作用不同：登记定义预期合同，监测估计当前可用边界，响应证明这次返回了什么。若响应丢掉 asOf 或 revision，不能由旧目录声明补齐。对高损失后续动作，还要从权威资源侧读回；只靠备用自身宣称“fresh”无法排除其时钟或后台错误。</p>
+      <h3>4. 把主机检查与拥有者条件执行分开</h3><p>主机在 dispatch 前核对 binding、主体、policy、目标资源和任务版本；但此时复制进度、授权或严重级别都可能变化。若资源 API 支持 ETag/revision 前置条件，可由受信任 adapter 传入 <code>expectedRevision</code> 或类似字段，由效果拥有者原子判定“仅在版本仍等于观察值时执行”。MCP 本身没有替所有工具规定该字段。读操作也要回传实际观察时间，不能用主机调用开始时间充当数据时间。若 owner 不支持条件执行，对写入或不可逆操作不能声称检查消除了竞态；需要 hold、重新读取或业务专用事务。</p>
+      <h3>5. 处理调用结果的四态</h3><p>结果不是只有 success/error。<em>confirmed current</em> 要有来源、字段、时间和版本满足 A；<em>confirmed stale</em> 可用于 B 或注明“截至 07:55”的背景；<em>rejected</em> 是 owner 明确拒绝条件或授权；<em>unknown</em> 包括超时、缺关键字段与无法验证的来源。未知读可按已定义的读合同重试或另取权威观察，但不能把旧数据填成当前值。若后续动作会发通知或更改事故状态，必须由独立的写入门检查当前权限与条件，不能沿用读工具的成功状态。</p>
+      <h3>6. 注入漂移来测整个决策，而非只测 parser</h3><p>构造可控 fake services：主服务在候选选择后断线；备用复制 lag 30 秒或五分钟；listChanged 在分页、恢复和发出调用前到达；工具名/schema 不变但后端改缓存；主体被撤销；response asOf 缺失或时钟偏差；expectedRevision 冲突。每个变体检查调用实际发给谁、是否越权、是否错误宣称 current、是否标明最后已知时间、是否保持未完成状态。评测同时统计安全停机的代价与错误替代的频率，不能只奖励“任务继续了”。</p>
+      <pre><code>need = task_step.required_effect
+binding = load_plan_binding()
+if not revalidate(binding, now, principal, policy):
+    candidates = resolve_equivalent_only(need, current_catalog)
+    if candidates.empty: return HOLD_WITH_REASON
+    binding = select_with_evidence(candidates, need)
+result = call_owner(binding, expected_revision_if_supported)
+return classify_by_source_time_revision_and_contract(result, need)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：目标相对的替代与新鲜度</h2></header>
+        <div class="section-copy"><p>对任务需求 R 和候选 b，写 <code>Sub(b,R,t)=Auth(b,t) ∧ Owner(b,R) ∧ Fields(b,R) ∧ Lag(b,t)≤Δ(R)</code>。Auth 是当前主体和政策允许；Owner 表示资源映射与环境正确；Fields 表示字段含义和完整性覆盖 R；Lag 是这次结果或可信监测给出的延迟上界；Δ 是任务允许的最大陈旧度。任何关键项未知，Sub 不成立。INC-42 当前状态的 Δ=60 秒，备用 lag=300 秒，故不能替代；趋势子任务 Δ=600 秒时，在其他条件成立下才可能替代。数字只是本文案例参数，不代表某产品 SLA。</p>
+      <p>若响应带 <code>asOf</code>，可计算 <code>Age=now−asOf</code>。now 是可信比较时钟，asOf 是数据源对该状态的观察时间；时钟不同步或 asOf 是“缓存写入时间”而非资源观察时间时，Age 不可靠。应记录时钟误差 ε，保守要求 <code>Age+ε≤Δ</code>，而不是把网络响应时间当 freshness。工程意义是新鲜度成为可拒绝条件，不能只在文字里写“实时”。</p>
+      <p>条件执行的形式是 <code>execute(a) only if revision=s</code>，其中 a 是动作、s 是计划依据的资源 revision。等号必须由资源拥有者在执行同一原子边界检查；主机先查 revision 再调用，只是两次分离操作。对只读工具，可让响应携带 revision 和 asOf 做验收；对写入，若 owner 无条件调用能力，系统不能靠 Agent 再检查一次来制造原子性。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>可用性：</strong>备用能力不是全有或全无。需求 A 被 hold，需求 B 可以在标注时间与来源后继续，既不编造当前状态，也不浪费历史数据。任务报告要展示部分完成与未证实项。</p><p><strong>安全：</strong>主机重验解决错路由，owner 条件检查解决最终竞态，结果验收解决返回值与目标不符；三个门的位置不同。若不可逆写入缺 owner 条件执行，增加模型自我检查并不能补上。</p><p><strong>成本：</strong>每步重抓目录和双重读回会增加延迟。只在绑定受影响、授权变化或高损失动作前做完整重验；缓存已有明确有效期，关键状态用资源侧版本验收。把额外开销与错误替代损失一起测量。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>乐观切换：</strong>同名、同 schema、同 readOnly 注解都不能证明备用有当前数据。忽略 asOf 会造成错误升级/降级报告。</p><p><strong>绝对停机：</strong>把每个子任务都按最严格的新鲜度判定，会丢掉合法历史分析。拆开 R 的条件并明确 partial 是更准确的执行状态。</p><p><strong>伪原子检查：</strong>主机 preflight 与 owner 执行之间有 TOCTOU；目录 epoch 只能约束主机视图，不能冻结远端资源。写入需 owner-side 条件或业务事务。</p><p><strong>错误时钟与标签：</strong>备用的 asOf 可能表示复制完成时间，不是源数据时间；时钟偏差、漏字段与部分响应必须落入 unknown 或 stale，不能被 HTTP 200 洗成 confirmed current。</p><p><strong>评测偏差：</strong>只测主服务故障而不测授权撤销、同名换义、通知延迟和条件冲突，会高估替代策略。报告 false substitution、错误“current”声明、安全 hold 与额外延迟，不只看完成率。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ul><li>备用 Tool 是否可用，取决于当前子任务的效果、来源、权限与新鲜度要求；等名不等价。</li><li>主机在 dispatch 前重验路由；资源拥有者在执行时检查条件；返回结果仍要按来源、asOf 和 revision 验收。</li><li>五分钟前的可靠快照可以是历史证据，不能被标成当前状态；未知必须保留。</li><li>用故障注入衡量错误替代与安全停机，避免把“继续执行”误当成功。</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25 Tools 规范</a>：tools/list、tools/call、listChanged 及工具定义。它没有为不同服务的同名工具定义业务等价或通用 expectedRevision。</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle'>MCP Lifecycle 规范</a>：连接初始化与能力协商的背景。</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization'>MCP Authorization 规范</a>：授权机制的协议边界；本文的任务级权限门是架构建议。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1'>RFC 9110 §13.1.1 If-Match</a>：条件请求的原子前提思想，只能在资源 API 支持时借鉴。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9111.html#section-4'>RFC 9111 §4 Cache Freshness</a>：缓存新鲜度语义。本文的 asOf、复制 lag 与误差模型是案例设计，不声称 MCP 工具自动提供这些字段。</li></ul><p>以上规范链接于 2026-12-11 核验可访问。INC-42、60 秒/十分钟要求、服务复制策略和测试结果都是本文教学情景；主机绑定、替代门及指标为编辑性工程推导，并非某产品现状。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>本专题总结与下一起点</h2></header>
+        <div class="section-copy"><p><strong>两篇已讲完：</strong>第 1 篇把长任务工具选择变成带资源主体、环境、授权视图、目录代际和效果合同的能力绑定；完整分页与快照追踪可见目录变化，硬筛选先于排序。第 2 篇让失效绑定在调用边界重验，按子任务证明备用服务是否覆盖来源、字段、权限与新鲜度；把主机 preflight、owner 条件执行和返回验收分开，并用故障注入测错误替代。</p><p><strong>尚未讲完：</strong>这一专题的动态目录与替代机制已闭合。真实服务的复制延迟上界、时钟语义、条件调用和资源 revision 必须逐一实测，不能由 MCP 名称或本文案例推定。更大的开放问题是：工具目录之外的模型、提示和策略版本同时变化时，长任务怎样保证决策可重放。</p><p><strong>下一篇起点：</strong>转入单独的长任务执行版本主题，从一次任务恢复时模型版本与 policy 同时变更出发，讨论决策环境的版本向量和可重放边界；本专题明天不续讲。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Dynamic Tool Catalog Internals · Part 2 of 2</p>
+      <h1>The Primary Tool Disconnects. Can the Agent Safely Use a Backup?</h1>
+      <p class="dek">Start with a failed binding for current incident state, then derive dispatch-time revalidation, goal-relative substitution proof, owner-side conditional execution, and catalog-drift failure injection.</p>
+      <div class="issue-meta"><span>2026-12-11</span><span>20 min read</span><span>Capability revalidation / Tool substitution / TOCTOU / Freshness / Agent evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>Yesterday the agent investigating INC-42 bound “read the current production severity with no more than 60 seconds of staleness” to the production service. Now the task resumes, and the primary disconnects just before dispatch. A backup also exposes <code>get_incident</code> with the same input and output fields, but it replicates data every five minutes. Its latest <code>asOf</code> is five minutes old. A silent switch may report old Sev 2 while the incident has become Sev 1. Yet a blanket stop would waste a backup that can safely serve a historical comparison subtask.</p>
+      <p><strong>Today's proposition:</strong> substitution is proved relative to the required effect of this step, not a tool name, JSON shape, or catalog rank. At dispatch, revalidate binding, authority, provenance, and freshness. If proof fails, preserve “current status unknown.” The agent may show explicitly timestamped last-known information, but it cannot promote that information to a current conclusion. Even if the host's pre-call check succeeds, the remote state may change between check and execution. The resource owner must enforce conditions and authorization at the call itself, returning a versioned result or a defined failure.</p>
+      <p>This closes Dynamic Tool Catalog Internals 2/2. Part 1 established what a durable choice is and how catalog changes preserve or invalidate identity. Part 2 asks when an invalidated choice may run, when another capability may replace it, and how the system avoids turning old data into a new fact.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Carry the binding to the dispatch boundary</h2></header>
+        <div class="section-copy"><p>Part 1 persisted a binding with trusted resource owner, environment, tool name, semantic contract, catalog generation, calling principal, and required fields and freshness. That binding is a revalidatable plan reference, not a permanent pass. MCP <code>tools/list</code> and listChanged support discovery and refresh; <code>tools/call</code> invokes a name on a particular connection. The specification does not prove that two servers are business-equivalent or supply a universal “compare resource revision at call time” field. The revalidation and substitution gates below are runtime design, not automatic MCP behavior.</p>
+      <p>Split the investigation into two requirements. A is “current production severity, at most 60 seconds old.” B is “severity trend over the last hour, tolerating at most ten minutes of replication delay.” The same backup may qualify for B but not A. The agent must not rewrite A into B to keep moving. If the user asked only for A, report that current status cannot be confirmed. If B was already part of the task, continue that subtask and label source and time. This decomposition makes stopping and proceeding semantic decisions rather than ad hoc responses to availability.</p>
+      <p>RFC 9110 conditional requests and RFC 9111 cache semantics are useful references for revisions, freshness, and conditional execution. They apply only when the resource API in use actually implements corresponding mechanisms. An MCP wrapper does not inherit HTTP ETag, Age, or atomicity automatically.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: revalidate, substitute, condition, accept</h2></header>
+        <div class="section-copy"><h3>1. Classify disconnection as binding invalidation, not a new choice</h3><p>The scheduler loads the planned step and its saved binding, then checks the active connection, catalog generation, calling principal, policy revision, and resource contract. The primary's disconnect means the binding is presently unavailable. It does not prove permanent retirement and does not authorize the backup. After reconnection, verify the server configuration, credential, tenant, and target tool contract again. A listChanged signal triggers revalidation of affected steps while preserving provenance of unexecuted plans. The agent must not send a call solely because an old name remains in model context.</p>
+      <h3>2. Make substitution a proof obligation</h3><p>For each task requirement, specify the required effect: authoritative source, environment, field interpretation, maximum lag, side-effect class, and authority scope. The backup's contract and runtime evidence must cover them. For A, a five-minute replication delay exceeds 60 seconds, so substitution fails. For B, a backup may serve historical trends if a trusted monitor bounds its lag, field semantics match, and this response's <code>asOf</code> is within ten minutes. Compatibility is directional: a live tool capable of A may also satisfy B, while an archive qualified for B need not satisfy A. Identical fields still require proof that incident IDs map to the same resource. If the backup's lag bound is unknown, “perhaps fresh” is not a pass.</p>
+      <h3>3. Separate catalog claims, operational evidence, and observation</h3><p>A backup's description or readOnly annotation is a server claim. A trusted adapter can register the replication relationship, maximum lag, and field mapping; monitoring can measure current lag; and the response needs source, <code>asOf</code>, revision, and completeness. These play different roles. Registration states the intended contract, monitoring estimates the current operating envelope, and the response shows what this call returned. A missing asOf or revision cannot be filled in from a cached catalog description. Before a high-loss downstream action, read back from an authoritative owner. A backup calling itself “fresh” cannot rule out a wrong clock or backend defect.</p>
+      <h3>4. Separate host preflight from owner-side conditional execution</h3><p>The host checks binding, principal, policy, resource, and goal version before dispatch. Replication progress, authority, or severity can still change immediately afterward. If the resource API supports ETag or revision preconditions, a trusted adapter can send <code>expectedRevision</code> or an equivalent value, and the effect owner can atomically require the observed version before executing. MCP does not define such a field for every tool. A read should return the actual observation time; host call-start time is not data time. Without owner-side conditional support, a write or irreversible action cannot claim that preflight eliminated the race. Hold, observe again, or use a business-specific transaction.</p>
+      <h3>5. Classify call outcomes into four states</h3><p>Results are not just success and error. <em>Confirmed current</em> needs source, fields, time, and version meeting A. <em>Confirmed stale</em> may support B or be labeled “last known as of 07:55.” <em>Rejected</em> is an explicit owner denial of condition or authorization. <em>Unknown</em> includes timeout, missing critical fields, and unverifiable provenance. An unknown read may be retried under a defined read contract or replaced with another authoritative observation; it must not be filled with old data and called current. If the next action sends a notification or changes incident state, an independent write gate checks current authority and conditions. A successful read does not grant that write.</p>
+      <h3>6. Inject drift and evaluate the decision, not just parsing</h3><p>Use controlled fake services. Disconnect primary after candidate selection; vary backup lag between 30 seconds and five minutes; deliver listChanged during pagination, resume, or just before dispatch; keep name and schema unchanged while backend behavior switches to cache; revoke the principal; omit response asOf or skew the clock; cause an expectedRevision conflict. In each variant inspect the actual destination, authority decision, current-versus-stale claim, last-known timestamp, and unresolved state. Report the cost of safe holds alongside wrong-substitution frequency. A metric that rewards only “the task kept going” will push the agent toward the wrong backup.</p>
+      <pre><code>need = task_step.required_effect
+binding = load_plan_binding()
+if not revalidate(binding, now, principal, policy):
+    candidates = resolve_equivalent_only(need, current_catalog)
+    if candidates.empty: return HOLD_WITH_REASON
+    binding = select_with_evidence(candidates, need)
+result = call_owner(binding, expected_revision_if_supported)
+return classify_by_source_time_revision_and_contract(result, need)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: goal-relative substitution and freshness</h2></header>
+        <div class="section-copy"><p>For requirement R and candidate b, write <code>Sub(b,R,t)=Auth(b,t) ∧ Owner(b,R) ∧ Fields(b,R) ∧ Lag(b,t)≤Δ(R)</code>. Auth means the current principal and policy permit the call. Owner means the resource mapping and environment are correct. Fields means their interpretation and completeness cover R. Lag is an upper bound from this response or trusted monitoring. Δ is the maximum staleness the task accepts. Unknown in any critical term does not satisfy Sub. For current INC-42 status, Δ is 60 seconds and backup lag is 300, so substitution fails. For the trend subtask, Δ is 600 seconds, so it may qualify if the other terms hold. These numbers are example requirements, not a product SLA.</p>
+      <p>When a response carries <code>asOf</code>, compute <code>Age=now−asOf</code>. now is a trusted comparison clock, while asOf is when the data source observed that resource state. If clocks are unsynchronized or asOf means “cache written” rather than “resource observed,” Age is unreliable. Record clock uncertainty ε and conservatively require <code>Age+ε≤Δ</code> instead of using network response time as freshness. The engineering result is a rejectable freshness condition, not a vague “real-time” adjective.</p>
+      <p>Conditional execution has the form <code>execute(a) only if revision=s</code>, with a the action and s the resource revision on which the plan relied. The resource owner must compare and execute within one atomic boundary. A host reading revision and then calling is two separate operations. A read-only tool can return revision and asOf for acceptance; a write without owner-side conditional support cannot gain atomicity merely because the agent checked again.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Availability:</strong> a backup is not all-or-nothing. Hold requirement A, while B can continue with explicit time and source labels. This avoids inventing a current state without wasting historical data. Task reports should show both completed and unverified parts.</p><p><strong>Safety:</strong> host revalidation prevents wrong routing, owner-side conditions address the final race, and result acceptance catches a response that misses the goal. These gates sit at different boundaries. More model self-checking cannot replace a missing owner-side condition for an irreversible write.</p><p><strong>Cost:</strong> refetching the catalog and reading back twice at every step adds latency. Fully revalidate when a binding is affected, authority changes, or a high-loss action approaches. Give cached evidence explicit validity and accept critical state through resource versions. Measure added work together with the loss from wrong substitution.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Optimistic switch:</strong> same name, schema, and readOnly annotation do not prove that a backup has current data. Ignoring asOf can misreport severity upgrades or downgrades.</p><p><strong>Absolute stop:</strong> applying the strictest freshness bound to every subtask discards valid historical analysis. Split R into its actual conditions and represent partial completion accurately.</p><p><strong>False atomicity:</strong> host preflight and owner execution have a time-of-check/time-of-use race. A catalog epoch constrains the host's view, not the remote resource. Writes need owner-side conditions or a business transaction.</p><p><strong>Bad clocks and labels:</strong> backup asOf may mean replication completion, not source observation. Clock skew, missing fields, and partial responses belong in unknown or stale rather than being laundered into confirmed current by HTTP 200.</p><p><strong>Evaluation bias:</strong> a test that only disconnects primary overestimates substitution. Inject authority revocation, same-name semantic change, delayed notification, and condition conflict. Report false substitutions, false “current” claims, safe holds, and latency in addition to task completion.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ul><li>A backup qualifies relative to this subtask's effects, source, authority, and freshness. Matching names do not establish equivalence.</li><li>The host revalidates routing before dispatch; the resource owner checks conditions at execution; the response is accepted against source, asOf, and revision.</li><li>A reliable five-minute-old snapshot may be historical evidence, but it cannot be labeled current. Preserve unknown.</li><li>Failure injection should measure wrong substitution and safe holds, not reward continuation alone.</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25 Tools specification</a>: tools/list, tools/call, listChanged, and tool definitions. It does not define business equivalence across same-name tools on different servers or a universal expectedRevision.</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle'>MCP Lifecycle specification</a>: connection initialization and capability negotiation context.</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization'>MCP Authorization specification</a>: the protocol's authorization boundary. The task-level authority gate here is an architectural proposal.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1'>RFC 9110 §13.1.1 If-Match</a>: a model for conditional requests, borrowed only where the resource API supports it.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9111.html#section-4'>RFC 9111 §4 Cache Freshness</a>: cache freshness semantics. This article's asOf, replication lag, and clock-error model are illustrative; MCP tools do not automatically supply those fields.</li></ul><p>All linked specifications were checked for accessibility on 2026-12-11. INC-42, the 60-second/ten-minute requirements, replication setup, and test outcomes are a teaching scenario. Host bindings, substitution gates, and metrics are editorial engineering deductions rather than claims about a current product.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Series synthesis and next starting point</h2></header>
+        <div class="section-copy"><p><strong>Completed across both parts:</strong> Part 1 turned a long-task tool choice into a binding with resource owner, environment, authorized view, catalog generation, and effect contract. Complete pagination and snapshots track visible catalog changes; hard constraints precede ranking. Part 2 revalidated a broken binding at dispatch, proved whether a backup covers each subtask's source, fields, authority, and freshness, separated host preflight from owner-side conditions and result acceptance, and evaluated wrong substitutions through failure injection.</p><p><strong>Still open:</strong> this series completes the dynamic-catalog and substitution mechanism. A real service's replication-lag bound, clock semantics, conditional calls, and resource revisions must each be measured; they cannot be inferred from an MCP name or this example. A broader open question is how a long task remains replayable when model, prompt, and policy versions change alongside the catalog.</p><p><strong>Next starting point:</strong> a separate long-task execution-version topic will begin with a resume where model version and policy change together and will examine decision-environment version vectors and replay limits. This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-10.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">Tool 名称没变，长任务中的 Agent 为什么会换错能力？</strong><strong data-nav-language="en" hidden>The Tool Name Has Not Changed. Why Did a Long-Running Agent Switch Capabilities?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
