@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-11",
-  "latestIssueDate": "2026-12-11",
+  "generatedAt": "2026-12-12",
+  "latestIssueDate": "2026-12-12",
   "completedTopics": [
     "dynamic-tool-capability-revalidation-substitution-race-evaluation",
     "agent-tool-contract-version-effect-sequencing-compensation-evaluation",
@@ -76,6 +76,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-12",
+      "topicId": "long-running-agent-decision-environment-version-cutover",
+      "seriesId": "long-running-agent-version-cutover-internals",
+      "part": 1,
+      "complete": false
+    },
     {
       "date": "2026-12-11",
       "topicId": "dynamic-tool-capability-revalidation-substitution-race-evaluation",
@@ -693,5 +700,26 @@
       "complete": false
     }
   ],
-  "pendingSeries": null
+  "pendingSeries": {
+    "id": "long-running-agent-version-cutover-internals",
+    "nextPart": 2,
+    "established": {
+      "zh": [
+        "长任务每次决定绑定 goal/model/prompt/runtime/tool/policy/evidence 版本向量，而非单一 appVersion",
+        "恢复在等待点设版本切换边界；保留已发生效果，未知 operation ID 先对账，新模型只接管未来分支",
+        "待执行动作按当前政策、证据、批准和资源侧条件重新许可，旧允许不自动继承",
+        "迁移函数必须保持真实效果与未决状态不变量，不支持的旧状态应 hold"
+      ],
+      "en": [
+        "Each long-task decision binds a goal/model/prompt/runtime/tool/policy/evidence version vector rather than one appVersion",
+        "Resume establishes a cutover barrier; preserve committed effects, reconcile unknown operation IDs, and let the new model own only future branches",
+        "Pending actions need renewed permission under current policy, evidence, approval, and owner-side conditions; old allowance does not carry over automatically",
+        "Migration preserves real effects and unresolved-state invariants; unsupported old states hold"
+      ]
+    },
+    "next": {
+      "zh": "Long-Running Agent Version Cutover Internals 2/2：对旧/新 decision epoch 做无副作用 shadow 对比，建立迁移覆盖、错误效果、安全 hold 与分阶段发布门。",
+      "en": "Long-Running Agent Version Cutover Internals 2/2: compare old and new decision epochs in side-effect-free shadow runs and set gates for migration coverage, wrong effects, safe holds, and staged rollout."
+    }
+  }
 }

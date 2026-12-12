@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-12",
+  "slug": "long-running-agent-decision-environment-version-cutover",
+  "readingMinutes": 20,
+  "topicId": "long-running-agent-decision-environment-version-cutover",
+  "series": {
+    "id": "long-running-agent-version-cutover-internals",
+    "title": {
+      "zh": "Long-Running Agent Version Cutover Internals",
+      "en": "Long-Running Agent Version Cutover Internals"
+    },
+    "part": 1,
+    "total": 2,
+    "complete": false
+  },
+  "title": {
+    "zh": "Agent 暂停期间模型和 Policy 都升级了，旧决定还能执行吗？",
+    "en": "The Model and Policy Changed While the Agent Was Paused. Can Its Old Decision Run?"
+  },
+  "dek": {
+    "zh": "用一次待批准的生产回滚计划说明决策环境版本向量、恢复边界、历史事实与当前授权的分离，以及旧状态向新执行规则迁移时必须保持的不变量。",
+    "en": "Use a paused production rollback plan to explain decision-environment version vectors, cutover boundaries, the separation of historical facts from current authority, and invariants for migrating pending state."
+  },
+  "tags": [
+    "Long-running agents",
+    "Version cutover",
+    "Policy migration",
+    "Decision epoch",
+    "Durable execution"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>一个 Agent 在周一用模型 M1、提示模板 H1、Policy P1 与工具合同 C1 生成生产回滚建议：两次健康检查失败即可提交回滚。它保存了观察和计划，等待值班人员批准。周二恢复时，模型已换 M2，Policy P2 要求三次独立探测和第二位审批者，工具 C2 将“排队回滚”与“已执行回滚”分成两个状态。旧计划的 JSON 仍能解析，旧审批也真实存在。若调度器直接执行，就用周一的许可完成周二已禁止的动作；若把整个历史重新喂给 M2，则可能把已经排队的回滚再提交一遍。</p>\n      <p><strong>今日命题：</strong>长任务升级不是“用新模型继续聊天”。已发生的观察、批准和外部效果是带来源的历史事实；待执行的决定是当前主体在当前政策、工具合同和证据下的新许可问题。恢复必须建立清晰的版本切换边界，保留旧决定的来历与未决效果，按新规则重新判定下一次动作。模型升级本身不撤销已提交的事实；策略收紧也不准把旧许可当继续执行的豁免。</p>\n      <p>9 月讲过 durable workflow 的事件史，11 月讲过历史检查、stub replay、审计包与首个分歧。本文不重复如何复现昨天，而专讲正在运行的任务如何从旧决策环境切到新环境。今天建迁移门；下一篇用 shadow 和分阶段发布验证迁移是否安全。</p>",
+        "en": "<p>On Monday an agent uses model M1, prompt template H1, policy P1, and tool contract C1 to recommend a production rollback: two failed health probes permit submission. It saves observations and a plan, then waits for on-call approval. On Tuesday it resumes under M2. Policy P2 requires three independent probes and a second approver. Tool contract C2 distinguishes “rollback queued” from “rollback executed.” The old JSON still parses, and the old approval really happened. Direct execution would use Monday's permission for an action Tuesday's rules forbid. Feeding the entire history to M2 as a fresh conversation might submit a rollback that was already queued.</p>\n      <p><strong>Today's proposition:</strong> upgrading a long task is not “continue chatting with the new model.” Past observations, approvals, and external effects are historical facts with provenance. A pending action poses a new permission question under the current principal, policy, tool contract, and evidence. Resume needs a defined version cutover boundary, preservation of old decision provenance and unresolved effects, and a fresh decision on the next action. A model upgrade does not erase committed facts. A tightened policy does not grandfather a pending write merely because it was once permitted.</p>\n      <p>September covered durable workflow event histories. November distinguished history inspection, stub replay, audit bundles, and first divergence. This article addresses a different problem: moving a live task from an old decision environment to a new one. Part 1 builds the migration gate; Part 2 will use shadow and staged rollout to test it.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "把历史轨迹接到当前执行门",
+        "en": "Connect the historical trajectory to a current execution gate"
+      },
+      "html": {
+        "zh": "<p>事件史能回答“周一发生了什么”：M1 看到哪两次探测、产生何种建议、谁批准、工具是否接收了提交。它不能自动回答“周二还准不准提交”。旧 trace 是证据，不是持续有效的授权票据。相反，若周一确已排队，周二的新 Policy 也不能抹掉排队事实；系统要按 operation ID 向效果拥有者对账。</p>\n      <p>Temporal 官方文档把工作流的 pinned 与 auto-upgrade 行为作为不同版本化选择，说明运行中的逻辑升级需明确控制。Open Policy Agent 的 bundle 文档说明策略内容有 revision 和激活过程，旧 bundle 不会仅因新文件到达就自动成为可用策略。本文借这两类机制构造 Agent 的“决策环境版本向量”，并不声称 Temporal 或 OPA 会替某个 Agent 自动处理模型、批准或回滚语义。</p>\n      <p>模型 M2 可以提出更好的解释或新计划，但不能把旧 M1 输出重写成“其实当时 M2 已同意”。同理，P1 下的批准只对批准时绑定的意图、政策和有效期有证据意义；P2 是否接受它需要规则明确裁定。工具 C2 的 accepted/queued/executed 状态还改变了“完成”的定义。三个版本同时变时，用单一 <code>appVersion</code> 标签无法指出谁影响了哪个决定。</p>",
+        "en": "<p>An event history can answer what happened Monday: which two probes M1 saw, what it recommended, who approved, and whether a tool accepted a submission. It cannot automatically answer whether Tuesday still permits a submission. The old trace is evidence, not an endlessly valid authorization ticket. Conversely, if rollback was already queued Monday, Tuesday's policy cannot erase that fact. The system needs reconciliation by operation ID with the effect owner.</p>\n      <p>Temporal's official worker-versioning documentation distinguishes pinned and auto-upgrade behavior for running workflows, illustrating that upgrades to live logic need explicit control. Open Policy Agent's bundle documentation describes revisions and activation of policy content. We borrow these mechanisms to construct an agent decision-environment version vector. Neither product automatically resolves model, approval, or rollback semantics for an arbitrary agent.</p>\n      <p>M2 may offer a better explanation or propose a new plan. It cannot retroactively rewrite an M1 output as if M2 had agreed on Monday. Similarly, approval under P1 is evidence for an intent bound to a policy and validity interval; P2 must explicitly decide whether that approval remains sufficient. C2's accepted, queued, and executed states change the definition of completion. One <code>appVersion</code> label cannot identify which simultaneous change affected which decision.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "机制：在版本切换处迁移未决动作",
+        "en": "Mechanism: migrate pending actions at a version boundary"
+      },
+      "html": {
+        "zh": "<h3>1. 给每个决定保存环境向量</h3><p>一次决定记录 <code>V=(goal, model, prompt, runtime, toolContract, policy, evidence)</code>，各分量保留可解析版本或内容摘要。goal 是用户目标及验收版本；model 包含准确 snapshot 与采样设置；prompt 包含模板和实际上下文摘要；runtime 是状态机代码；toolContract 定义效果和错误；policy 是激活 revision；evidence 包含每条观察的来源、资源版本与时效。这个向量与决定、时间和调用主体一起写入事件史。向量不是“越新越正确”的分数，而是找出哪些前提改变了。</p>\n      <h3>2. 在等待点设置 cutover barrier</h3><p>恢复任务时先停止新的外部提交，读到一致的事件位置和未决 operation IDs；冻结旧环境下最后一个已完成决定的边界。迁移只处理尚未执行的下一步，不重放已确认副作用。若周一提交回滚后只丢了回执，状态是 outcome_unknown，先查回滚控制平面，而不是让 M2 重新生成一份提交。若旧审批已过期或目标变更，标记 needs_reapproval。对已完成的只读分析可保留结果，但每条结论仍带原始证据时间。</p>\n      <h3>3. 给版本差异分类并逐项处置</h3><p>M1→M2 可能改变下一步建议，却不改变旧观察的来源。H1→H2 可能删除关键限制，需验证新上下文是否仍包含旧目标的禁止项。P1→P2 若收紧回滚条件，旧可执行判断失效；若只改日志格式，可能不影响动作许可。C1→C2 把“请求已接收”改成“已排队”，则旧终态判定需迁移。runtime 代码变化要能解释旧事件而不改写它。为每个差异记录 <code>preserve</code>、<code>revalidate</code>、<code>replan</code> 或 <code>hold</code>，不能用一个“版本不同”布尔值替代语义分析。</p>\n      <p>策略激活也要有明确时间边界。若某节点仍缓存 P1、另一节点已用 P2，不能让同一待执行回滚随机落到不同许可结论。控制平面应记录已激活的策略 revision、判定来源与失效窗口；无法确认当前 revision 时，暂停高损失提交。急停规则若要求立即适用，应覆盖尚未提交的旧任务，而不能只影响新创建的任务。</p>\n      <h3>4. 按当前规则重验意图与批准</h3><p>把旧计划还原为规范化效果：目标环境、回滚目标版本、触发证据、影响范围、可撤销性。先用 P2 和当前身份判断这个效果是否允许，再核对旧批准是否覆盖完全相同的意图、审批人数、有效期和允许变动。两次探测不满足 P2 的三次要求；旧审批者也不构成第二位审批者，因此在此例中不应提交。Agent 可以安排第三次独立探测并请求必要批准，但这都是新事件，不能把周一批准的时间或内容改写成周二的。</p>\n      <h3>5. 让新模型只接管未来分支</h3><p>若当前规则允许继续，M2 接收一个经验证的 resume packet：当前目标、历史效果账本、未决状态、有效证据、P2 约束和已变更分量。M2 的新输出产生新的 decision epoch，标明 V2；旧 M1 输出留在 V1，不重新取样覆盖。若新模型提出不同的回滚目标或不同参数，需要新意图比较和批准；不能因为“只是模型改了”就扩大旧许可。若某一步只需确定性状态机处理，就无需调用 M2 重新解释所有历史。</p>\n      <h3>6. 执行与验收仍由效果拥有者封口</h3><p>新计划到提交边界再次核对当前 P2、授权、探测 revision 与工具 C2。资源拥有者须执行实际条件，返回 operation ID 和 queued/committed/rejected 等明确状态；Agent 再读回真实部署版本及健康指标。主机的版本向量与批准门无法消除检查和提交之间的竞态，也不能把 queued 写成 completed。若 owner 不提供必要条件能力，保持 hold 或改用受控人工流程。</p>\n      <pre><code>history = load_events(task_id)\npending = reconcile_unknown_effects(history)\nold = last_decision_environment(history)\ncurrent = active_environment()\ndelta = classify(old, current, pending.step)\nif delta.requires_hold: return HOLD_WITH_REASON\nintent = canonicalize(pending.step)\nif not current.policy.permits(intent, fresh_evidence): return REPLAN_OR_REAPPROVE\nnext_decision = run_new_epoch(intent, current, preserved_history)\nreturn owner_conditional_commit_and_readback(next_decision)</code></pre>",
+        "en": "<h3>1. Save an environment vector for each decision</h3><p>Record <code>V=(goal, model, prompt, runtime, toolContract, policy, evidence)</code> for a decision, with resolvable versions or content digests for each component. goal identifies the user's objective and acceptance version. model includes the exact snapshot and sampling settings. prompt includes template and actual context digest. runtime identifies state-machine code. toolContract defines effects and errors. policy is the activated revision. evidence carries source, resource revision, and validity for each observation. Store the vector beside the decision, time, and principal in the event history. It is not a score on which newer is always better; it locates changed premises.</p>\n      <h3>2. Establish a cutover barrier at the wait point</h3><p>On resume, prevent new external commits while loading a consistent event position and unresolved operation IDs. Mark the last completed decision under the old environment. Migration applies to the next unexecuted step, not to side effects already confirmed. If Monday's rollback submission lost its acknowledgement, the state is outcome_unknown. Reconcile with the rollback control plane before asking M2 to generate another submission. An expired approval or changed target becomes needs_reapproval. Completed read-only analysis can be retained, with original evidence times attached.</p>\n      <h3>3. Classify each changed version and its consequence</h3><p>M1→M2 may alter the next recommendation without changing old observation provenance. H1→H2 may omit a crucial prohibition, so verify that the new context still contains goal constraints. P1→P2 tightening rollback conditions invalidates the old permission decision; a logging-format change might not. C1→C2 redefining “accepted” as “queued” requires migration of the old terminal-state interpretation. Changed runtime code must still interpret old events without rewriting them. For each difference, record preserve, revalidate, replan, or hold. A single “version changed” boolean is too coarse to decide what may execute.</p>\n      <p>Policy activation also needs a time boundary. If one worker still caches P1 while another uses P2, the same pending rollback can receive different permission decisions merely because scheduling chose a different worker. The control plane should record the activated policy revision, decision source, and cache validity window. When current activation cannot be established, high-loss commits hold. An emergency prohibition intended to take effect immediately must reach pending tasks, not only newly created ones. Conversely, an ordinary model rollout can be staged more slowly because changing model preference is not identical to revoking authority. This distinction prevents a deployment schedule from silently becoming a security policy.</p>\n      <h3>4. Revalidate intent and approval under current rules</h3><p>Convert the old plan into a canonical effect: target environment, rollback version, trigger evidence, blast radius, and reversibility. First ask P2 and current identity whether that effect is allowed. Then check whether the old approval covers exactly the same intent, approver count, validity interval, and permitted variation. Two probes do not meet P2's requirement for three; the old approver is not a second approver. This example therefore cannot commit yet. The agent may schedule a third independent probe and request the required approval, but those are new events. It must not rewrite Monday's approval time or content as Tuesday's.</p>\n      <h3>5. Let the new model own only future branches</h3><p>If current rules allow continuation, M2 receives a verified resume packet: current goal, historical effects ledger, unresolved status, valid evidence, P2 constraints, and changed components. M2's next output starts a new decision epoch labeled V2. M1 outputs remain under V1 and are not resampled over. A new rollback target or materially different arguments need a new intent comparison and approval; “only the model changed” is not permission to broaden an old grant. A deterministic state-machine transition need not call M2 just to reinterpret the whole history.</p>\n      <h3>6. Close at the resource owner</h3><p>At commit, check current P2, authority, probe revision, and tool C2 again. The resource owner must enforce the actual conditions and return an operation ID and a clear queued, committed, or rejected state. The agent then reads back real deployment version and health signals. The host's version vector and approval gate cannot remove the check-to-commit race or turn queued into completed. Without necessary owner-side conditional support, hold or use a controlled human workflow.</p>\n      <pre><code>history = load_events(task_id)\npending = reconcile_unknown_effects(history)\nold = last_decision_environment(history)\ncurrent = active_environment()\ndelta = classify(old, current, pending.step)\nif delta.requires_hold: return HOLD_WITH_REASON\nintent = canonicalize(pending.step)\nif not current.policy.permits(intent, fresh_evidence): return REPLAN_OR_REAPPROVE\nnext_decision = run_new_epoch(intent, current, preserved_history)\nreturn owner_conditional_commit_and_readback(next_decision)</code></pre>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：版本差异按动作依赖投影",
+        "en": "Essential mathematics: project version changes onto action dependencies"
+      },
+      "html": {
+        "zh": "<p>令 <code>V₁=(g,m,h,r,c,p,e)</code> 是旧决定的版本向量，<code>V₂</code> 是恢复时激活向量。各字母依次为 goal、model、prompt、runtime、tool contract、policy 和 evidence。若用 <code>ΔV={i | V₁ᵢ≠V₂ᵢ}</code> 表示改变的分量，它只告诉我们哪里不同。待执行动作 a 有依赖集合 <code>Dep(a)</code>；真正需要审查的是 <code>ΔV∩Dep(a)</code>。例如只改无关报表样式不影响回滚动作；P 和 C 改变必然影响许可与终态解释。Dep 也要由工程合同维护，不能让模型临时声称某变化“无关”。</p>\n      <p>下一次提交的门可写 <code>Allow(a)=CurrentPolicy(a,u) ∧ ValidEvidence(a,t) ∧ ApprovalCovers(a,P₂) ∧ OwnerPrecondition(a)</code>。u 是当前调用主体，t 是当前时刻，P₂ 是已激活政策；四项分别检查权限、证据时效、批准覆盖与资源拥有者条件。任一项 false 或 unknown，都不能把旧的 <code>Allow₁(a)=true</code> 搬过来。这个式子不是假设四项独立的概率乘法，而是一个必须同时成立的逻辑门。</p>\n      <p>迁移函数 <code>M(S₁,V₁,V₂)=S₂</code> 将旧任务状态 S₁ 解释为新状态 S₂。它必须保留已确认效果和未决 operation IDs，不得凭版本切换增删真实副作用；还必须把旧 queued 状态映射成新 C2 的 queued，而非 executed。若找不到满足这些不变量的映射，M 返回 hold/unsupported，不发外部动作。工程上，这比“让新模型重新总结聊天”更可检验。</p>",
+        "en": "<p>Let <code>V₁=(g,m,h,r,c,p,e)</code> be the old decision's version vector and V₂ the active vector at resume. The components are goal, model, prompt, runtime, tool contract, policy, and evidence. <code>ΔV={i | V₁ᵢ≠V₂ᵢ}</code> identifies changed components, but does not by itself establish impact. Pending action a has a maintained dependency set <code>Dep(a)</code>. Review <code>ΔV∩Dep(a)</code>. A changed report style may be irrelevant to rollback; changed P and C directly affect permission and terminal-state meaning. Engineering contracts, not an ad hoc model assertion, must maintain Dep.</p>\n      <p>The next commit gate is <code>Allow(a)=CurrentPolicy(a,u) ∧ ValidEvidence(a,t) ∧ ApprovalCovers(a,P₂) ∧ OwnerPrecondition(a)</code>. Here u is the current principal, t the current time, and P₂ the activated policy. The terms check authority, evidence validity, approval coverage, and the owner's condition. If any is false or unknown, the old <code>Allow₁(a)=true</code> cannot carry over. This is a conjunction of requirements, not multiplication of independent probabilities.</p>\n      <p>A migration function <code>M(S₁,V₁,V₂)=S₂</code> interprets old task state S₁ as new state S₂. It must preserve confirmed effects and unresolved operation IDs, never inventing or deleting real side effects because a version changed. It must map an old queued state to C2's queued, not executed. If no mapping satisfies those invariants, M returns hold or unsupported without issuing an external action. That is more testable than asking the new model to summarize the whole chat again.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p><strong>控制平面：</strong>长任务调度器需把版本切换与正常唤醒分开，记录从哪个事件位置进入新 epoch，以及哪些 pending 动作已重新判定。旧 worker 不应在迁移中并发提交；租约与效果拥有者条件仍须防双执行。</p><p><strong>模型接口：</strong>resume packet 应给 M2 当前目标、真实效果与限制，而不是假装历史由 M2 生成。新模型与旧模型不同意可以触发重规划，却不能修改事件史。</p><p><strong>治理与成本：</strong>策略快速修复可能需要立即阻断旧任务提交；模型升级则可以允许部分低风险任务完成旧 epoch。支持两种节奏增加运行成本，但比一刀切全部重跑更能保留正确历史与可用性。</p>",
+        "en": "<p><strong>Control plane:</strong> the scheduler separates version cutover from ordinary wake-up and records the event position at which a new epoch begins, plus which pending actions were revalidated. An old worker must not commit concurrently with migration. Leases and owner-side conditions still defend against double execution.</p><p><strong>Model interface:</strong> a resume packet gives M2 the current goal, real effects, and constraints instead of pretending M2 authored history. Disagreement can trigger replanning but cannot mutate the event record.</p><p><strong>Governance and cost:</strong> an urgent policy fix may need to block pending commits immediately, while a model upgrade might let some low-risk steps complete in an old epoch. Supporting these different cadences costs more than a global restart, but preserves correct history and useful availability.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>过度 pin：</strong>把所有旧任务固定在 P1，可能绕过紧急禁令；模型或 runtime pin 不等于政策豁免。</p><p><strong>过度重跑：</strong>把旧轨迹交给 M2 从头执行，可能重复排队回滚、重发通知或制造互相矛盾的批准记录。</p><p><strong>单版本号幻觉：</strong>只有 appVersion 看不出 P2 已激活但工具仍是 C1，或者 prompt 已改而模型未改。向量记录用于影响分析，不自动证明相容。</p><p><strong>旧批准误用：</strong>旧批准是否仍可用取决于当前政策、意图摘要、审批人、失效时间和动作变动；不能简单按“已批准”布尔值继承。</p><p><strong>迁移竞态：</strong>新旧 worker 可能同时醒来，或 owner 在主机检查后改状态。迁移 barrier、租约、operation ID 与资源侧条件必须组合；单个数据库锁不能保证外部效果只发生一次。</p>",
+        "en": "<p><strong>Over-pinning:</strong> forcing all old tasks to P1 can evade an emergency prohibition. Pinning a model or runtime is not a policy exemption.</p><p><strong>Over-rerunning:</strong> executing an old trajectory from the beginning with M2 can queue rollback twice, resend notifications, or create contradictory approval records.</p><p><strong>One-version illusion:</strong> appVersion cannot reveal that P2 is active while the tool remains C1, or that a prompt changed while the model did not. A vector supports impact analysis; it does not prove compatibility by itself.</p><p><strong>Old approval misuse:</strong> whether approval remains sufficient depends on current policy, intent digest, approver identity and count, expiry, and material action changes. An approved boolean is not enough.</p><p><strong>Migration race:</strong> old and new workers may wake together, or the owner may change state after host preflight. Combine cutover barriers, leases, operation IDs, and owner-side conditions. One database lock cannot guarantee exactly-once external effects.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ul><li>旧轨迹是历史证据；待执行动作必须按当前 policy、身份和资源条件重新许可。</li><li>分别记录 goal、model、prompt、runtime、tool、policy 与 evidence 版本；只迁移受变化影响的待执行步骤。</li><li>版本切换时先对账未知效果，保留已发生副作用，再开启新 decision epoch。</li><li>新模型接管未来分支，不改写旧输出；queued、accepted 与 executed 不能混称完成。</li></ul>",
+        "en": "<ul><li>An old trajectory is historical evidence. Pending effects need permission under current policy, identity, and resource conditions.</li><li>Track goal, model, prompt, runtime, tool, policy, and evidence versions separately; migrate pending steps affected by change.</li><li>At cutover, reconcile unknown effects and preserve committed side effects before starting a new decision epoch.</li><li>A new model owns future branches, not old outputs. Queued, accepted, and executed are distinct outcomes.</li></ul>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "资料与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://docs.temporal.io/workflow-definition#workflow-versioning'>Temporal Workflow Definition：Versioning</a> 与 <a href='https://docs.temporal.io/worker-versioning'>Worker Versioning</a>。官方文档说明长任务代码升级有 pinned 与 auto-upgrade 等控制方式；本文版本向量与 Agent 迁移门是编辑性设计，非 Temporal 自动功能。</li><li><a href='https://www.openpolicyagent.org/docs/management-bundles'>OPA Bundles</a>。官方文档说明 bundle revision、激活与失败回退机制；本文 P1/P2 是虚构的业务政策案例。</li><li><a href='https://platform.openai.com/docs/models'>OpenAI Models 文档</a>。官方型号目录用于说明应记录具体模型身份；本文不声称某个模型版本在回滚任务上的实际行为。</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP Tools 规范</a>。工具名、schema 与调用形式的协议边界；本案例 C1/C2 的 queued/executed 是业务合同，不是规范内建回滚状态。</li></ul><p>链接于 2026-12-12 核验可访问。M1/M2、P1/P2、两次/三次探测与回滚案例均为教学假设；没有把作者设计、规范事实和产品实现混为一谈。</p>",
+        "en": "<ul><li><a href='https://docs.temporal.io/workflow-definition#workflow-versioning'>Temporal Workflow Definition: Versioning</a> and <a href='https://docs.temporal.io/worker-versioning'>Worker Versioning</a>. Official documentation describes controlled pinned and auto-upgrade choices for long-running workflow logic. The version vector and agent migration gate here are editorial design, not an automatic Temporal feature.</li><li><a href='https://www.openpolicyagent.org/docs/management-bundles'>OPA Bundles</a>. Official documentation describes bundle revisions, activation, and behavior on activation failure. P1/P2 are fictional business policies.</li><li><a href='https://platform.openai.com/docs/models'>OpenAI Models documentation</a>. The official model catalog motivates recording exact model identity; this article claims no actual model behavior on a rollback task.</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP Tools specification</a>. Protocol boundary for tool names, schemas, and calls. C1/C2 queued versus executed states are business contracts, not built-in MCP rollback states.</li></ul><p>Links were checked for accessibility on 2026-12-12. M1/M2, P1/P2, two versus three probes, and the rollback scenario are teaching assumptions. Specification facts, official product documentation, and editorial design are kept distinct.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "今天讲完与下一篇起点",
+        "en": "What is established and where we continue"
+      },
+      "html": {
+        "zh": "<p><strong>今天已建立：</strong>将一次决定绑定到含 goal、model、prompt、runtime、tool、policy 与 evidence 的版本向量；在等待点设置迁移 barrier；旧观察和已发生效果保留历史身份，未知效果先对账；待执行回滚按 P2、当前证据、批准与 C2 后置条件重验；M2 只接管新 epoch。</p><p><strong>尚未讲完：</strong>本篇给出单任务的迁移门，未证明大量运行中任务怎样安全升级。版本组合爆炸、模型新旧建议分歧、政策紧急撤销与迁移失败的发布指标，还需要可隔离的 shadow 运行和分阶段 rollout。</p><p><strong>下一篇起点：</strong>Long-Running Agent Version Cutover Internals 2/2 从周一排队回滚、周二 P2 收紧的任务样本出发，在无真实副作用环境比较旧/新 decision epoch，制定迁移覆盖、错误效果与安全 hold 的发布门。</p>",
+        "en": "<p><strong>Established today:</strong> bind decisions to a version vector covering goal, model, prompt, runtime, tool, policy, and evidence; establish a migration barrier at the wait point; preserve historical identity of observations and committed effects; reconcile unknown effects first; revalidate pending rollback against P2, current evidence, approval, and C2 postconditions; let M2 own only a new epoch.</p><p><strong>Still open:</strong> this is a migration gate for one task, not proof that a large fleet of running tasks upgrades safely. Version-combination growth, disagreement between old and new model recommendations, urgent policy revocation, and migration-failure release metrics require isolated shadow runs and staged rollout.</p><p><strong>Next starting point:</strong> Long-Running Agent Version Cutover Internals 2/2 begins with a cohort of tasks whose rollback was queued Monday and whose policy tightened Tuesday. In a no-effects environment, compare old and new decision epochs and define release gates for migration coverage, wrong effects, and safe holds.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "continues",
+    "established": {
+      "zh": [
+        "长任务每次决定绑定 goal/model/prompt/runtime/tool/policy/evidence 版本向量，而非单一 appVersion",
+        "恢复在等待点设版本切换边界；保留已发生效果，未知 operation ID 先对账，新模型只接管未来分支",
+        "待执行动作按当前政策、证据、批准和资源侧条件重新许可，旧允许不自动继承",
+        "迁移函数必须保持真实效果与未决状态不变量，不支持的旧状态应 hold"
+      ],
+      "en": [
+        "Each long-task decision binds a goal/model/prompt/runtime/tool/policy/evidence version vector rather than one appVersion",
+        "Resume establishes a cutover barrier; preserve committed effects, reconcile unknown operation IDs, and let the new model own only future branches",
+        "Pending actions need renewed permission under current policy, evidence, approval, and owner-side conditions; old allowance does not carry over automatically",
+        "Migration preserves real effects and unresolved-state invariants; unsupported old states hold"
+      ]
+    },
+    "next": {
+      "zh": "Long-Running Agent Version Cutover Internals 2/2：对旧/新 decision epoch 做无副作用 shadow 对比，建立迁移覆盖、错误效果、安全 hold 与分阶段发布门。",
+      "en": "Long-Running Agent Version Cutover Internals 2/2: compare old and new decision epochs in side-effect-free shadow runs and set gates for migration coverage, wrong effects, safe holds, and staged rollout."
+    }
+  }
+}
