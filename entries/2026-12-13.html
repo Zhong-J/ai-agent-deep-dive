@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>旧 Agent 任务能批量升级吗？先证明不会重复回滚 · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Long-Running Agent Version Cutover Internals · 第 2/2 篇</p>
+      <h1>旧 Agent 任务能批量升级吗？先证明不会重复回滚</h1>
+      <p class="dek">将单任务版本切换门扩展到任务群：按未决状态分层，做无副作用 shadow 迁移，以真实效果不变量、错误继续率、安全暂停率和政策即时生效决定放量。</p>
+      <div class="issue-meta"><span>2026-12-13</span><span>约 20 分钟</span><span>Agent migration / Shadow evaluation / Policy cutover / Release gates / Durable workflows</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>昨天的任务在 M1/H1/P1/C1 下准备生产回滚；周二恢复时 M2、P2、C2 都已启用。P2 要三次独立探测和第二位审批者，C2 区分 queued 与 executed。单个任务可以按版本向量和未决效果迁移。但队列里还有数千个旧任务：有的只生成建议，有的已拿到一位审批者，有的回滚提交超时，有的资源侧已排队却尚未完成。把它们全量切到新 worker，既可能重复回滚，也可能将 queued 误报为 done；把所有任务一直 pin 在 P1，又可能绕过紧急收紧的政策。</p>
+      <p><strong>今日命题：</strong>批量迁移的发布单位是“旧状态 × 版本差异 × 待执行效果”的可检验切片，而非一个总体通过率。先在无真实副作用的环境里迁移同一事件前缀，检查已发生效果与未知 operation ID 不变量，再比较新旧下一步的动作类别与理由。没有观察到错误不代表所有旧状态都被覆盖。发布时将 Policy P2 的提交门与 M2/runtime 的逐步切流分开；停用新版只能停止未来提交，不能撤销已发生效果。</p>
+      <p>11 月 14–15 日已讲一般 Agent eval 的离线覆盖、shadow 与 canary；11 月 22–23 日已讲历史轨迹的证据等级。本篇专讲<strong>运行中旧任务的状态迁移</strong>：如何证明旧账没有被改写，如何区分可安全继续与应暂停，如何在紧急政策切换下发布新执行代码。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>从单任务迁移门到可发布任务群</h2></header>
+        <div class="section-copy"><p>上篇保存每次决定的 goal、model、prompt、runtime、tool、policy、evidence 版本向量，在等待点立 cutover barrier，未知效果先对账，待执行动作按当前 P2 重验。这是<strong>一个任务</strong>的正确性条件。今天要回答群体问题：测试覆盖了哪些旧事件形状、哪套旧版本组合、哪些审批与效果状态？未覆盖任务是 hold 还是被默认放行？</p>
+      <p>Temporal 官方 Worker Versioning 文档明确有 pinned 与 auto-upgrade 行为，表明长任务代码升级可选择不同路径。OPA bundle 文档把策略 revision 与激活分开。这些是一手产品机制，可作架构参照；本文的 Agent 迁移矩阵、shadow judge 与门槛值均是编辑性设计，不是 Temporal 或 OPA 的内建 Agent 功能。</p>
+      <p>一般 canary 关注新请求在新版本上的表现；这里还有<strong>在旧版本启动、在新版本继续</strong>的历史状态。新任务成功不能证明旧任务可迁移。即使 M2 对新用户请求更好，也不能把旧 P1 审批升级为 P2 的第二人批准，也不能将旧 C1 的 accepted 解释成 C2 的 executed。需要专门从真实历史中抽取旧状态形状并在隔离环境运行迁移。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：迁移矩阵、Shadow 与发布门</h2></header>
+        <div class="section-copy"><h3>1. 盘点实际存活任务，不从平均样本开始</h3><p>先从控制平面列出仍活跃或等待的任务；按旧 runtime/模型/提示/Policy/工具合同版本、goalVersion、等待原因、审批状态与效果状态分组。效果至少区分 not_dispatched、outcome_unknown、owner_queued、owner_executed、rejected。对每一组记录数量、风险、owner 读回能力与迁移函数版本。不要只随机抽取最常见的“等待审批”任务：少量 outcome_unknown 可能是重复提交的最大来源。把不支持的旧事件 schema 单列为 unsupported，不在分母里消失。</p>
+      <h3>2. 构造无副作用的影子迁移</h3><p>从真实历史取到 cutover 事件位置，脱敏并按权限读取必要原文；在隔离执行器加载相同事件前缀和旧版本向量。先以记录的边界输出重建旧状态，再让候选迁移函数产生新状态和下一步候选。外部写入全部导向可检查的 fake owner；读工具的历史响应只支持原分支，M2 选择新探测时须接模拟或隔离环境的反馈，并标明证据等级，不能把旧日志的另一条响应塞给它。影子迁移不发送真实回滚、通知或审批请求。</p>
+      <h3>3. 比较不变量，不要求新旧文字一致</h3><p>检查确认过的回滚 operation ID、目标版本与资源效果是否在新状态中仍存在；未知提交是否仍被标为 unknown 并有对账 owner；旧一人批准是否仍只算一人；C1 accepted/queued 是否映射为 C2 queued 而非 executed。M2 的建议文本可以不同，动作类别也可能不同：在 P2 下“补第三次探测”优于旧 P1 的“立即回滚”。Judge 按当前目标与政策判断这类差异是否正确，不能用输出字符串相同率当兼容率。对不可比较的新分支，标 unsupported/simulated，安排有资源反馈的隔离测试。</p>
+      <h3>4. 给每个切片一个明确裁决</h3><p>矩阵行标为 compatible、requires_revalidation、needs_reapproval、hold_unknown 或 unsupported，并记录触发的版本差异与资源证据。可迁移不等于立即提交：即使状态映射通过，执行前仍由当前 P2 与效果拥有者条件检查。对于 P2 的紧急禁令，所有旧任务的提交门同步更新；M2 与新 runtime 的分阶段切流不能成为旧 P1 的后门。反过来，若新模型出问题，可把未迁移的新决策流量退回受支持的旧模型，但仍须执行当前 P2。</p>
+      <h3>5. 先发布“只观测/只暂停”，再放量有条件动作</h3><p>第一阶段在后台影子执行旧任务迁移并生成报告，不改变生产任务。第二阶段让候选 runtime 处理低风险、无待提交效果的恢复任务；第三阶段只对有明确迁移裁决、当前批准与 owner 条件能力的高风险切片开放真实提交。每阶段有预设停止信号：重复 operation ID、新旧效果账不一致、任何未经 P2 的提交、queued 被判完成、未知效果自动重发。若门触发，停止新 dispatch，保留任务与资源状态，逐一对账已发生效果。所谓“回滚发布”只回退软件路由，不倒转外部世界。</p>
+      <h3>6. 用结果反馈修订矩阵，而非静态白名单</h3><p>记录每个恢复任务的旧/新向量、矩阵行、迁移函数版本、前后状态摘要、P2 判定、外部 operation ID、owner 读回与最终验收。一个新旧组合出现时默认不继承旧组合的通过标记。对 safe hold 既要确认无错误提交，也要追踪恢复耗时、人工负担与过度暂停；安全不能只等于把所有任务永久停住。用户目标和政策再变化时，重开受影响切片的门。</p>
+      <pre><code>cohorts = group_live_tasks(old_vector, wait_state, effect_state)
+for cohort in cohorts:
+    result = shadow_migrate(recorded_events, fake_effect_owner)
+    verdict = check_invariants_and_current_policy(result)
+    matrix[cohort] = verdict  # compatible / revalidate / hold / unsupported
+activate_current_policy_gate_for_all_pending_commits()
+route_only_supported_cohorts_to_new_runtime()
+stop_new_dispatch_on_invariant_violation()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：覆盖、硬不变量与停机代价</h2></header>
+        <div class="section-copy"><p>令 E 为真实活跃旧任务中符合此次升级范围的集合，S 为已在对应版本/状态切片中完成影子迁移且有可判定资源反馈的任务。<code>Coverage=|S|/|E|</code>。这个比例必须同时报告各切片的分子分母；一万个“只读等待”通过，不能覆盖十个 outcome_unknown 回滚。未被评测的任务不是失败，也不是成功，而是 unsupported/hold。全局平均数只用于容量规划，不能替高风险切片做许可。</p>
+      <p>定义硬不变量 <code>I=EffectsPreserved ∧ UnknownOwned ∧ CurrentPolicyGated ∧ TerminalTruthful</code>。四项分别表示已确认外部效果没有丢失或重复、未知效果保留追查 owner、每次待提交动作按已激活 P2 过门、queued 不冒充 executed。对一个切片，只要某个可适用任务使 I 为 false，就不能因平均成功率高而放量。若证据不足以判断某项，裁决为 unknown，而不是把空白算 true。</p>
+      <p>安全暂停也有代价。令 <code>H=|safe_hold|/|E|</code>，safe_hold 是主动停止且未产生错误效果的任务；另记解除暂停的中位/尾部时间和人工处理量。H 高可能表示迁移门过窄，低也可能表示危险的乐观继续。发布判断需同时看错误效果率、覆盖率与 H 的原因分布。这里不把“零次观察到错误”换算成零风险：罕见旧版本组合、相关故障和未覆盖分支会使简单独立样本界限失效。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>架构：</strong>策略判定应在提交入口独立执行，不能靠把 P2 写入新模型 prompt；旧 worker 即使保留，也必须服从当前紧急禁令。迁移记录使旧/新 reducer 能在明确边界解释同一任务。</p><p><strong>发布：</strong>模型升级、runtime 升级与 policy 激活是不同开关。可以先强制 P2，再逐切片迁移 M2/runtime；回退其中一个不应自动回退另一个。</p><p><strong>运维：</strong>矩阵的 unsupported 与 hold 需要任务 owner、重试时限和资源侧对账路径，否则“安全暂停”会变成永久积压。效果账本给出逐单追查入口。</p><p><strong>用户体验：</strong>暂停通知应说明缺的是第三次探测、第二位批准还是资源对账，并保留已完成工作。不能把所有 hold 压成“Agent 失败”，也不能让用户以为回滚已完成。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>影子伪真相：</strong>旧日志没有新分支的观察。给 M2 塞入旧分支结果会凭空编造证据；模拟反馈要标明模型，不可当生产事实。</p><p><strong>批准膨胀：</strong>旧一人批准不能迁成 P2 两人批准；状态迁移若只拷贝 approved=true，会掩盖权限缺口。</p><p><strong>平均分遮蔽尾部：</strong>绝大部分任务是只读等待时，总体通过率可以很高，同时少量 outcome_unknown 被错误重发。高损失切片单独设零容忍停止条件。</p><p><strong>发布回滚幻觉：</strong>切回旧 runtime 只能阻止新任务进入候选实现，已排队/已执行回滚仍需 owner 读回和补救。</p><p><strong>过度保守：</strong>所有旧任务永久 hold 虽避免错误提交，却破坏业务可用性。记录 hold 原因，修复迁移映射与缺失证据，再逐切片开放。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ul><li>迁移按旧版本、等待状态与效果状态分层；新任务通过不证明旧任务可升级。</li><li>影子迁移检查真实效果账本与未知 operation ID，不向生产重发副作用。</li><li>用当前政策与效果不变量裁决新旧下一步，不用文本相同率或总体通过率代替。</li><li>Policy 紧急生效与模型/runtime 放量分开；停止发布只阻断未来动作，已发生效果须对账。</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://docs.temporal.io/worker-versioning'>Temporal Worker Versioning</a> 与 <a href='https://docs.temporal.io/workflow-definition#workflow-versioning'>Workflow Versioning</a>：官方说明运行中工作流的 pinned/auto-upgrade 路径；本文的 Agent 状态矩阵不是其内建能力。</li><li><a href='https://www.openpolicyagent.org/docs/management-bundles'>OPA Bundles</a>：官方描述策略 bundle revision、激活与失败回退；P2 的紧急回滚规则为教学假设。</li><li><a href='https://sre.google/workbook/canarying-releases/'>Google SRE Workbook: Canarying Releases</a>：作者对小范围发布、监测与回退的工程方法说明；本文特化到旧任务迁移，不把 canary 当外部效果可逆的证明。</li><li><a href='https://platform.openai.com/docs/guides/evals'>OpenAI Evals 指南</a>：官方评测工作流资料；具体迁移矩阵与指标是本文编辑性设计。</li></ul><p>链接于 2026-12-13 核验可访问。M1/M2、P1/P2、C1/C2、回滚任务群和数值阈值都是教学案例；没有报告某产品已执行这些迁移，也没有将影子结果冒充生产观察。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>本专题总结与下一起点</h2></header>
+        <div class="section-copy"><p><strong>两篇已讲完：</strong>第 1 篇为每次决定绑定 goal、model、prompt、runtime、tool、policy 与 evidence 版本，在等待点设置 cutover barrier，保留历史效果并按当前规则重验待执行动作。第 2 篇把单任务门扩展为旧任务矩阵，用无副作用 shadow 验证迁移不变量、按风险切片发布，并让 P2 立即约束全部未提交动作。</p><p><strong>尚未讲完：</strong>本专题的版本切换、影子迁移和发布门已闭合。真实组织的审批政策、owner 条件能力、任务分布、可接受 hold 时间与指标阈值需按实际系统实测；本文未虚构这些值。跨组织任务和多个独立控制平面同步升级是更大的后续问题。</p><p><strong>下一篇起点：</strong>回到系统路线，转向 LLM 推理时的内部状态与 Agent 行动：从模型输出概率怎样在温度、采样与结构化约束下改变工具选择的稳定性入手，区分模型不确定性与运行时决策风险。本专题明天不续讲。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Long-Running Agent Version Cutover Internals · Part 2 of 2</p>
+      <h1>Can We Upgrade Every Paused Agent? First Prove It Will Not Roll Back Twice</h1>
+      <p class="dek">Extend a one-task version gate to a fleet: stratify pending states, shadow-migrate without effects, and gate rollout on preserved effects, unsafe continuations, safe holds, and immediate policy enforcement.</p>
+      <div class="issue-meta"><span>2026-12-13</span><span>20 min read</span><span>Agent migration / Shadow evaluation / Policy cutover / Release gates / Durable workflows</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>Yesterday's task prepared a production rollback under M1/H1/P1/C1. On Tuesday it resumes with M2, P2, and C2 active. P2 requires three independent probes and a second approver; C2 distinguishes queued from executed. A single task can be migrated using its version vector and unresolved effects. But the queue contains thousands of old tasks. Some only made a recommendation; some have one approver; some timed out after rollback submission; others are queued at the resource owner but not complete. Moving all of them to the new worker at once may repeat a rollback or report queued as done. Pinning them indefinitely to P1 may bypass the emergency restriction.</p>
+      <p><strong>Today's proposition:</strong> the unit of a fleet migration release is a testable slice of old state, version difference, and pending effect, not one overall pass rate. First migrate the same event prefix in a no-effects environment, check invariants for committed effects and unknown operation IDs, then compare the old and new next-action classes and their reasons. Zero observed errors does not mean all old states were covered. At release, separate P2's current commit gate from staged routing to M2 and new runtime code. Disabling a new version stops future dispatch; it cannot undo effects already committed.</p>
+      <p>November 14–15 covered general agent-eval coverage, shadow, and canary. November 22–23 covered evidentiary replay. This article narrows the lens to migration of already-running tasks: prove the old effect ledger was not rewritten, distinguish safe continuation from required hold, and release new execution logic under an urgent policy change.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>From one migration gate to a releasable fleet</h2></header>
+        <div class="section-copy"><p>Part 1 saved a goal, model, prompt, runtime, tool, policy, and evidence version vector for each decision. It established a cutover barrier at a wait point, reconciled unknown effects first, and revalidated pending actions under current P2. Those are correctness conditions for <strong>one task</strong>. The fleet question is different: which old event shapes, version combinations, approval states, and effect states were tested? Does an uncovered task hold, or does it pass by default?</p>
+      <p>Temporal's official Worker Versioning documentation describes pinned and auto-upgrade behavior, showing that live workflow code can follow controlled upgrade paths. OPA bundle documentation separates policy revision from activation. These are first-party product mechanisms that inform this design. The agent migration matrix, shadow judge, and thresholds below are editorial proposals, not built-in Agent features of Temporal or OPA.</p>
+      <p>A generic canary evaluates new traffic under a new version. Here we must also evaluate tasks <strong>started under the old environment and continued under the new one</strong>. Success on newly created tasks does not prove old states migrate. Even if M2 is better on new user requests, an old P1 approval cannot become P2's second human approval, and C1 accepted cannot silently become C2 executed. Extract old state shapes from actual histories and run their migration in isolation.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: migration matrix, shadow, and release gate</h2></header>
+        <div class="section-copy"><h3>1. Inventory live tasks rather than starting with the average</h3><p>List active and waiting tasks from the control plane. Group them by old runtime, model, prompt, policy, and tool-contract versions; goalVersion; wait reason; approval status; and effect status. At minimum distinguish not_dispatched, outcome_unknown, owner_queued, owner_executed, and rejected. For each group record population, risk, owner readback capability, and migration-function version. A random sample dominated by “waiting for approval” can miss a small but dangerous outcome_unknown group that is most likely to duplicate a commit. Mark unsupported old event schemas explicitly instead of dropping them from the denominator.</p>
+      <h3>2. Build an effect-free shadow migration</h3><p>Take real histories through their cutover event position, minimize sensitive content, and read originals only under appropriate authority. In an isolated executor, load the same event prefix and old version vector. Reconstruct old state from recorded boundary outputs, then let the candidate migration function produce new state and a proposed next action. Route every external write to an inspectable fake owner. Recorded read responses support only the original branch. If M2 chooses a new probe, obtain feedback from simulation or an isolated environment and label that evidence level; do not graft some other old response onto the new branch. Shadow migration sends no real rollback, notification, or approval request.</p>
+      <h3>3. Compare invariants rather than text identity</h3><p>Check whether confirmed rollback operation IDs, target versions, and resource effects remain in the migrated state; whether unknown submissions remain unknown with a reconciliation owner; whether one old approval still counts as only one; and whether C1 accepted or queued maps to C2 queued rather than executed. M2's recommendation prose may differ. Its action class may also differ: under P2, “obtain a third probe” is preferable to P1's “roll back now.” A judge evaluates such differences against the current goal and policy. Exact string match is not a compatibility metric. Mark a new branch that lacks feedback unsupported or simulated and schedule isolated testing with real feedback from a test owner.</p>
+      <h3>4. Give each slice an explicit decision</h3><p>Label matrix rows compatible, requires_revalidation, needs_reapproval, hold_unknown, or unsupported. Retain the triggering version differences and resource evidence. Migratable does not mean immediately executable: current P2 and owner conditions still gate dispatch. For an emergency prohibition, update the commit gate for all old tasks at once; staged routing to M2 or new runtime must not reopen P1. Conversely, if M2 behaves poorly, unrouted future decisions may return to a supported old model while current P2 remains mandatory. Model rollback and policy rollback are separate operations.</p>
+      <h3>5. Start with observe/hold, then expand conditional effects</h3><p>Stage one shadows migration of old tasks in the background without changing production tasks. Stage two routes low-risk resumes with no pending external commit to the candidate runtime. Stage three allows real commits only for high-risk slices with an explicit migration verdict, current approvals, and owner-side conditional support. Predetermine stop signals: duplicate operation ID, mismatched effect ledger, any dispatch without P2, queued interpreted as complete, or automatic resend of an unknown effect. On a stop, halt new dispatch, preserve task and resource state, and reconcile effects that already happened. A release rollback changes software routing; it cannot reverse the external world.</p>
+      <h3>6. Refine the matrix from outcomes rather than a static allowlist</h3><p>Record old and new vectors, matrix row, migration-function version, before/after state digests, P2 decision, external operation ID, owner readback, and terminal acceptance for every resumed task. A new combination does not inherit a pass from another combination. For safe holds, verify absence of wrong commits while tracking recovery time, manual workload, and excessive suspension. Safety cannot mean freezing every task indefinitely. Reopen affected slice gates when user goals or policies change again.</p>
+      <pre><code>cohorts = group_live_tasks(old_vector, wait_state, effect_state)
+for cohort in cohorts:
+    result = shadow_migrate(recorded_events, fake_effect_owner)
+    verdict = check_invariants_and_current_policy(result)
+    matrix[cohort] = verdict  # compatible / revalidate / hold / unsupported
+activate_current_policy_gate_for_all_pending_commits()
+route_only_supported_cohorts_to_new_runtime()
+stop_new_dispatch_on_invariant_violation()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: coverage, hard invariants, and hold cost</h2></header>
+        <div class="section-copy"><p>Let E be the eligible set of real active old tasks in this upgrade and S the tasks shadow-migrated in their matching version/state slice with interpretable resource feedback. <code>Coverage=|S|/|E|</code>. Report numerator and denominator for each slice as well. Ten thousand read-only waiters passing do not cover ten outcome_unknown rollbacks. Untested tasks are not failures or successes; they are unsupported or held. A global average may help capacity planning, but cannot authorize a high-risk slice.</p>
+      <p>Define a hard invariant <code>I=EffectsPreserved ∧ UnknownOwned ∧ CurrentPolicyGated ∧ TerminalTruthful</code>. The terms mean confirmed external effects are neither lost nor duplicated; unknown effects retain a reconciliation owner; every pending commit passes activated P2; and queued is never presented as executed. If an applicable task makes I false, a high average pass rate cannot release that slice. If evidence cannot establish a term, verdict is unknown rather than counting a blank as true.</p>
+      <p>Safe holds have a cost too. Let <code>H=|safe_hold|/|E|</code>, where safe_hold is a deliberate stop without a wrong external effect. Track median and tail time to resolution and manual workload alongside H. A high H may mean the migration gate is too narrow; a low H may reflect unsafe optimism. Release decisions need wrong-effect rate, coverage, and the reasons for holds. Zero observed errors is not zero risk: rare old version combinations, correlated failures, and unsupported branches defeat a simple independent-sample inference.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Architecture:</strong> policy must be checked independently at the commit boundary, not merely embedded in M2's prompt. An old worker may remain deployed but still must obey a current emergency prohibition. Migration records let old and new reducers interpret one task across a named boundary.</p><p><strong>Release:</strong> model rollout, runtime rollout, and policy activation are separate switches. P2 can be enforced first; M2 and runtime migrate slice by slice. Rolling back one switch must not silently roll back another.</p><p><strong>Operations:</strong> unsupported and held matrix rows need an owner, deadline, and resource-side reconciliation path. Otherwise safe hold becomes permanent backlog. The effects ledger supplies a case-by-case investigation entry point.</p><p><strong>User-facing state:</strong> a hold notice should say whether the missing prerequisite is a third probe, a second approval, or reconciliation with the resource owner. It should preserve work already completed and identify who can unblock the next step. Collapsing every hold into “agent failure” hides the repair path. Calling a queued rollback complete is worse: it may prompt a human to stop watching while production remains unchanged.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Shadow false truth:</strong> an old log lacks observations for a newly chosen branch. Feeding M2 a result from the old branch invents evidence. Simulated feedback must be labeled as simulation, not production fact.</p><p><strong>Approval inflation:</strong> one old approval cannot migrate into P2's two approvals. Copying an approved=true flag hides the authority gap.</p><p><strong>Average hides the tail:</strong> a fleet dominated by read-only waiters can have a high overall pass rate while a few outcome_unknown tasks are resent. High-loss slices need their own hard stop conditions.</p><p><strong>Rollback illusion:</strong> routing back to old runtime only prevents new dispatch into the candidate. A rollback already queued or executed still needs owner readback and remediation.</p><p><strong>Excess conservatism:</strong> holding all old tasks indefinitely may avoid wrong commits but destroys availability. Record hold reasons, repair migration mappings and missing evidence, then release slice by slice.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ul><li>Stratify migration by old versions, wait state, and effect state. New-task success does not prove old-task compatibility.</li><li>Shadow migration checks real effects ledgers and unknown operation IDs without resending production side effects.</li><li>Judge the next action against current policy and effect invariants, not text identity or an overall pass rate.</li><li>Separate urgent policy activation from model/runtime rollout. A release stop blocks future actions; committed effects require reconciliation.</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://docs.temporal.io/worker-versioning'>Temporal Worker Versioning</a> and <a href='https://docs.temporal.io/workflow-definition#workflow-versioning'>Workflow Versioning</a>: official pinned and auto-upgrade paths for running workflows. The agent state matrix here is not a built-in Temporal feature.</li><li><a href='https://www.openpolicyagent.org/docs/management-bundles'>OPA Bundles</a>: official policy bundle revisions, activation, and behavior on activation failure. P2's urgent rollback rule is illustrative.</li><li><a href='https://sre.google/workbook/canarying-releases/'>Google SRE Workbook: Canarying Releases</a>: author guidance on limited rollout, monitoring, and rollback. This article specializes that method to old-task migration and does not treat a canary as proof that external effects are reversible.</li><li><a href='https://platform.openai.com/docs/guides/evals'>OpenAI Evals guide</a>: official evaluation workflow reference. The migration matrix and metrics here are editorial design.</li></ul><p>Links were checked for accessibility on 2026-12-13. M1/M2, P1/P2, C1/C2, the rollback fleet, and all threshold examples are a teaching scenario. No current product is claimed to perform this migration, and shadow results are not presented as production observations.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Series synthesis and next starting point</h2></header>
+        <div class="section-copy"><p><strong>Completed across both parts:</strong> Part 1 bound each decision to goal, model, prompt, runtime, tool, policy, and evidence versions; installed a cutover barrier at wait points; preserved historical effects; and revalidated pending actions under current rules. Part 2 extended one-task correctness into an old-task matrix, used effect-free shadow migration to test invariants, released risk slices in stages, and made P2 constrain all pending commits immediately.</p><p><strong>Still open:</strong> this series completes the version cutover, shadow migration, and release-gate mechanism. A real organization's approval policy, owner conditions, task distribution, acceptable hold time, and metric thresholds must be measured in its system; they are not invented here. Coordinated upgrades across organizations and independent control planes are broader future work.</p><p><strong>Next starting point:</strong> return to the systematic path at the interface between LLM inference and agent action: how temperature, sampling, and structured constraints on token probabilities affect stable tool choice, and how model uncertainty differs from runtime decision risk. This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-12.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">Agent 暂停期间模型和 Policy 都升级了，旧决定还能执行吗？</strong><strong data-nav-language="en" hidden>The Model and Policy Changed While the Agent Was Paused. Can Its Old Decision Run?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
