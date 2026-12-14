@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-13",
-  "latestIssueDate": "2026-12-13",
+  "generatedAt": "2026-12-14",
+  "latestIssueDate": "2026-12-14",
   "completedTopics": [
+    "llm-tool-choice-constrained-decoding-action-risk",
     "long-running-agent-version-migration-shadow-release-gates",
     "dynamic-tool-capability-revalidation-substitution-race-evaluation",
     "agent-tool-contract-version-effect-sequencing-compensation-evaluation",
@@ -40,6 +41,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "llm-to-tool-decoding-internals",
     "long-running-agent-version-cutover-internals",
     "dynamic-tool-catalog-internals",
     "agent-tool-semantic-composition-internals",
@@ -78,6 +80,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-14",
+      "topicId": "llm-tool-choice-constrained-decoding-action-risk",
+      "seriesId": "llm-to-tool-decoding-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-13",
       "topicId": "long-running-agent-version-migration-shadow-release-gates",
