@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-14",
-  "latestIssueDate": "2026-12-14",
+  "generatedAt": "2026-12-15",
+  "latestIssueDate": "2026-12-15",
   "completedTopics": [
+    "agent-replicated-read-monotonicity-current-state-gates",
     "llm-tool-choice-constrained-decoding-action-risk",
     "long-running-agent-version-migration-shadow-release-gates",
     "dynamic-tool-capability-revalidation-substitution-race-evaluation",
@@ -41,6 +42,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "replicated-observation-internals",
     "llm-to-tool-decoding-internals",
     "long-running-agent-version-cutover-internals",
     "dynamic-tool-catalog-internals",
@@ -80,6 +82,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-15",
+      "topicId": "agent-replicated-read-monotonicity-current-state-gates",
+      "seriesId": "replicated-observation-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-14",
       "topicId": "llm-tool-choice-constrained-decoding-action-risk",

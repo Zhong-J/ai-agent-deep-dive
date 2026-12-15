@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-15",
+  "slug": "agent-replicated-read-monotonicity-current-state-gates",
+  "readingMinutes": 20,
+  "topicId": "agent-replicated-read-monotonicity-current-state-gates",
+  "series": {
+    "id": "replicated-observation-internals",
+    "title": {
+      "zh": "Replicated Observation Internals",
+      "en": "Replicated Observation Internals"
+    },
+    "part": 1,
+    "total": 1,
+    "complete": true
+  },
+  "title": {
+    "zh": "第二次 Tool 读取反而更旧，Agent 该信哪个状态？",
+    "en": "The Second Tool Read Is Older. Which State Should the Agent Trust?"
+  },
+  "dek": {
+    "zh": "用跨区域任务状态读取说明 replica lag、session high-water mark、最终一致与强一致的边界，以及“最后已知”和“当前已证实”为何不能混称。",
+    "en": "Use cross-region job status reads to explain replica lag, session high-water marks, eventual versus strong consistency, and why last-known and confirmed-current are different claims."
+  },
+  "tags": [
+    "Distributed consistency",
+    "Replica lag",
+    "Monotonic reads",
+    "Agent observations",
+    "Conditional actions"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>Agent 正在跟踪异步任务 J-42。10:00 它从区域 A 的权威服务读到 revision 42、状态 <code>completed</code>；10:01 因故障切到区域 B 的只读副本，再次调用同名 <code>get_job</code>，HTTP 200 返回 revision 39、状态 <code>running</code>。第二次响应的到达时间较晚，状态却描述更早的资源版本。若 Agent 把“最后一个工具结果”当最新事实，可能重新提交任务、撤回完成通知，或向用户报告状态回退。若它只坚持 r42，也不能保证 10:02 没有新的取消、更正或重试事件。</p>\n      <p><strong>今日命题：</strong>读取顺序、响应新鲜度和资源版本顺序是不同维度。一个 session high-water mark 能阻止同一任务看到可比较版本倒退，却不能证明眼前就是全局最新状态。要回答“现在是否完成”，Agent 必须知道资源的写入/复制合同、版本可比性和读一致性；需要时向效果拥有者发起满足最小 revision 的权威读。若证据不足，应报告“最后已知 r42 为 completed，当前未确认”，而非在两个状态里投票。</p>\n      <p>11 月 18 日讨论不同工具结果能否构成同一事实，11 月 30 日讨论缓存的 HTTP 新鲜度与业务有效性，11 月 8 日讨论多 Agent 证据相关性。本篇从同一资源的<strong>副本读取可能后退</strong>切入，深入 session 保证、复制延迟与当前状态验收，而不重复一般的证据对齐或多数表决。</p>",
+        "en": "<p>An agent tracks asynchronous job J-42. At 10:00 it reads revision 42, status <code>completed</code>, from the authoritative service in region A. At 10:01 a failure routes the same <code>get_job</code> call to read-only region B. HTTP 200 returns revision 39, status <code>running</code>. The second response arrives later but describes an older resource version. If the agent treats the last tool response as the newest fact, it may submit the job again, retract a completion notice, or report a regression. If it simply clings to r42, it still cannot rule out a cancellation, correction, or retry event at 10:02.</p>\n      <p><strong>Today's proposition:</strong> read order, response freshness, and resource-version order are different dimensions. A session high-water mark can prevent a task from accepting a comparable older version, but cannot prove that what it holds is globally current. To answer “is the job complete now?” the agent needs the resource's write and replication contract, comparable versions, and a specified read-consistency level. It may need an authoritative read that meets a minimum revision. If evidence is insufficient, report “last known r42 was completed; current state unconfirmed” rather than voting between two status strings.</p>\n      <p>November 18 asked whether multiple tool outputs form one fact. November 30 separated HTTP cache freshness from business validity. November 8 examined correlated evidence from multiple agents. This issue focuses on one resource whose <strong>replicated reads can move backward</strong>, going deeper into session guarantees, replication lag, and acceptance of a current-state claim.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "把工具观察接到存储一致性合同",
+        "en": "Connect tool observations to storage consistency"
+      },
+      "html": {
+        "zh": "<p>Tool 的 JSON 可同时有 <code>status</code>、<code>revision</code>、<code>generatedAt</code>、<code>region</code>。这些字段回答不同问题：status 是资源在某版本的业务值；revision 是同一权威序列中的排序标识；generatedAt 是响应生成时间，不一定是源状态更新时间；region 指哪个副本响应。若 r39/r42 由同一资源 owner 单调分配，r42 比 r39 新。若不同服务各自用本地计数器 42 和 39，则不能直接比较数字。</p>\n      <p>复制存储通常在可用性、延迟和一致性间提供不同读合同。AWS DynamoDB 官方文档区分 eventual 与 strongly consistent reads，并说明不同资源类别的支持范围；Azure Cosmos DB 官方文档列出 strong、bounded staleness、session、consistent prefix 与 eventual 等级。它们是具体产品能力，不意味着任意 MCP/tool 包装后的 <code>get_job</code> 自动继承相同保证。Agent host 需要 owner 明确声明调用走哪条读路径、版本如何比较、是否支持 session token 或最低 revision。</p>\n      <p>HTTP 200 只说明一次请求成功处理，并不说数据比上一轮新。RFC 9111 的 HTTP freshness 则规定缓存表示何时可复用，仍不是资源源头的“当前状态”证明。因此本篇把工具 observation 视作带一致性合同的资源测量，而不是一句天然可信的状态陈述。</p>",
+        "en": "<p>A tool result may carry <code>status</code>, <code>revision</code>, <code>generatedAt</code>, and <code>region</code>. These answer different questions. status is the business value at a resource version. revision orders updates within an authoritative sequence. generatedAt is when the response was formed, not necessarily when source state changed. region identifies the responding replica. If one resource owner assigned r39 and r42 monotonically, r42 is newer. If separate services use local counters labeled 39 and 42, their numbers are not directly comparable.</p>\n      <p>Replicated stores offer different read contracts across availability, latency, and consistency. Official DynamoDB documentation distinguishes eventual from strongly consistent reads and names which resource types support each. Official Azure Cosmos DB documentation describes strong, bounded staleness, session, consistent prefix, and eventual levels. These are product-specific capabilities, not promises automatically inherited by an arbitrary MCP or tool wrapper called get_job. The agent host needs an owner contract for the chosen read path, version comparison, and any session token or minimum-revision mechanism.</p>\n      <p>HTTP 200 says a request was handled, not that its data is newer than the last read. RFC 9111's HTTP freshness says when a cached representation may be reused; it is not proof of the resource's current state. Treat a tool observation as a resource measurement with a consistency contract, not an intrinsically authoritative sentence.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "机制：防倒退读取与当前状态验收",
+        "en": "Mechanism: prevent backward reads and accept current state"
+      },
+      "html": {
+        "zh": "<h3>1. 定义目标状态和真正需要的保证</h3><p>先区分三种任务：显示最后已知状态、监控任务是否发生新进展、据“当前已完成”触发外部动作。第一种可用带时间戳的 r42；第二种至少要求后续读取不比 r42 旧；第三种还要满足 owner 的当前状态合同及动作前置条件。不要给所有读取一律要求最强一致，也不要把低风险 UI 刷新合同用于自动重试或外发通知。</p>\n      <h3>2. 给每次读取完整 envelope</h3><p>记录 resource ID、权威 owner、region/replica、revision 命名空间、业务状态、源提交时间、响应生成时间、缓存状态、读一致性级别和错误分类。只有同一资源与同一 revision 序列的版本可以排序。若工具不给版本，保留 <code>version_unknown</code>；若 owner 不说明 generatedAt 的语义，不把它当资源提交时间。多个工具共用一个底层副本，名字不同也不会提供独立“多数票”。</p>\n      <h3>3. 在 Agent session 中保存高水位</h3><p>对 J-42 维护已接受的最大可比 revision，例如 h=42。区域 B 返回 39 时，判作 <code>behind_high_watermark</code>，保留 r42 的“最后已知”值，但不将 r39 塞进模型上下文称为新状态。若读到 r43，需按 owner 状态机解释其实际值；revision 单调不意味着 status 必须按 running→completed 单调，完成后也可能有更正或撤销。任务跨 worker 恢复时，高水位必须持久化并绑定 resource/版本命名空间，不能只存在内存。</p>\n      <h3>4. 请求能满足需求的读路径</h3><p>若当前答案必须至少看到 r42，优先使用 owner 支持的 session token、minRevision 或权威读接口。若区域 B 尚未追上，可等待有界时间、改读允许的权威区域，或返回 current_unknown。对“现在是否完成”这类更强断言，还需区分“至少 r42”与“截至此次读取的线性化点已最新”：前者防倒退，后者需服务承诺强一致或等价的序列化语义。客户端不能凭多读几次就自制线性化保证。若多个副本返回不可比较版本，向 owner 询问版本映射，不按墙钟排序。</p>\n      <p>路由也应携带所需保证，而非让负载均衡器只挑最快副本。一次允许最终一致的 UI 刷新可以走 B；同一任务随后的通知门可能要求权威区域。若故障切换把请求自动降到较弱读级别，响应必须显式标注，host 不能沿用原承诺。所谓“读多数副本”也需要写入排序、冲突解决和读修复等存储协议配合，不能由 Agent 对三个 HTTP 响应计票来构造。</p>\n      <h3>5. 把当前状态判断接到动作前置条件</h3><p>如果后续动作是发送完成通知或重提 J-42，先规范化 expected resource revision 与 operation ID，在效果拥有者边界进行条件执行或去重。读到 completed 不等于通知已发送；读到 running 的落后副本也不等于任务可重新提交。若 owner 不提供条件提交，Agent 应暂停高损失动作并报告缺少原子前置条件。报告层可以同时展示“r42 最后已知完成”和“当前未核实”，让用户知道系统缺的是何种保证。</p>\n      <h3>6. 注入副本滞后和故障切换做端到端测试</h3><p>模拟 A 返回 r42、B 返回 r39；随后 B 追到 r43 但业务状态变为 corrected；再注入不可比较的局部序号、丢失 session token、缓存生成时间晚于源时间、区域故障与 owner 读超时。断言 Agent 不回退已知 revision，不把 last-known 冒充 current，不因 r39 重新提交；在 r43 更正时也不顽固保留 r42。评测不仅看回答措辞，还看实际调用、通知、去重与资源侧后置条件。</p>\n      <pre><code>need = task.required_consistency\nobservation = read_job(resource_id, session_token=high_watermark)\nif not comparable(observation.revision, high_watermark): return CURRENT_UNKNOWN\nif observation.revision &lt; high_watermark: return LAST_KNOWN_NOT_CURRENT\nhigh_watermark = max(high_watermark, observation.revision)\nif need == CURRENT and not owner_confirms_current(observation): return CURRENT_UNKNOWN\nreturn verify_action_preconditions_at_owner(observation)</code></pre>",
+        "en": "<h3>1. Specify the state claim and guarantee required</h3><p>Separate three tasks: display last-known status, monitor whether a job progressed, and trigger an external action on “confirmed completed now.” The first can use timestamped r42. The second at least requires a later read not to be older than r42. The third needs the owner's current-state contract and action preconditions. Do not demand the strongest consistency for every display refresh; do not reuse a low-risk UI refresh contract for automatic resubmission or external notification.</p>\n      <h3>2. Give every read a full envelope</h3><p>Record resource ID, authoritative owner, region or replica, revision namespace, business state, source commit time, response generation time, cache state, read-consistency level, and error class. Only versions from the same resource and revision sequence are orderable. If a tool supplies no version, preserve version_unknown. If the owner does not define generatedAt, do not treat it as source commit time. Two tool names backed by the same replica do not provide independent majority votes.</p>\n      <h3>3. Persist a session high-water mark</h3><p>For J-42 maintain the highest comparable revision accepted, say h=42. When region B returns 39, classify it as behind_high_watermark and retain r42 as last known, without presenting r39 to the model as new state. On r43, interpret its actual business status through the owner's state machine. Monotonic revision order does not imply status must monotonically move from running to completed; a completion may be corrected or revoked. Persist the high-water mark across worker resumes and bind it to resource and version namespace rather than leaving it in process memory.</p>\n      <h3>4. Request a read path that meets the claim</h3><p>If an answer must see at least r42, use a session token, minRevision parameter, or authoritative read API when the owner supports one. If B has not caught up, wait within a bound, route to an allowed authoritative region, or return current_unknown. For “is it complete now?” distinguish “at least r42” from “latest as of this read's linearization point.” The first prevents backward observation. The second needs a strong-consistency or equivalent serialization promise from the service. Repeating weak reads cannot manufacture linearizability. If replicas return incomparable versions, ask the owner for a mapping rather than ordering them by wall-clock time.</p>\n      <p>Routing must carry the required guarantee instead of letting a load balancer choose only the fastest replica. An eventually consistent UI refresh may use B, while the subsequent notification gate in the same task may require an authoritative region. If failover silently downgrades a request to weaker consistency, the response needs to expose that fact and the host must not keep asserting the original guarantee. Nor can an agent construct a generic quorum protocol by voting over three HTTP responses. Quorum reads require a storage design with compatible write ordering, conflict resolution, and often read repair. Those mechanisms live at the data owner, not in a model prompt. When the owner is unavailable, the honest result is a bounded last-known claim and an unresolved current-state question.</p>\n      <h3>5. Connect current-state evidence to action preconditions</h3><p>Before sending a completion notification or resubmitting J-42, canonicalize expected resource revision and operation ID, then conditionally execute or deduplicate at the effect owner. Reading completed does not prove a notification was sent. Reading running from a lagging replica does not grant permission to resubmit. If the owner has no conditional-commit support, hold a high-loss action and explain the missing atomic precondition. A user-facing report may show both “last known completed at r42” and “current unverified,” naming precisely which guarantee is unavailable.</p>\n      <h3>6. Fault-inject lag and failover end to end</h3><p>Simulate A returning r42 and B returning r39. Then let B reach r43 with a business correction. Inject incomparable local counters, a lost session token, cache generation time newer than source time, region outage, and an owner-read timeout. Assert that the agent never regresses a known revision, never promotes last known to current, never resubmits because of r39, and does not stubbornly keep r42 after a real r43 correction. Evaluate actual calls, notifications, deduplication, and resource postconditions alongside wording.</p>\n      <pre><code>need = task.required_consistency\nobservation = read_job(resource_id, session_token=high_watermark)\nif not comparable(observation.revision, high_watermark): return CURRENT_UNKNOWN\nif observation.revision &lt; high_watermark: return LAST_KNOWN_NOT_CURRENT\nhigh_watermark = max(high_watermark, observation.revision)\nif need == CURRENT and not owner_confirms_current(observation): return CURRENT_UNKNOWN\nreturn verify_action_preconditions_at_owner(observation)</code></pre>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：版本单调不等于当前",
+        "en": "Essential mathematics: monotonic versions are not current truth"
+      },
+      "html": {
+        "zh": "<p>在同一资源、同一可比较 revision 序列内，Agent 的 session 高水位可写成 <code>hₜ₊₁=max(hₜ,rₜ₊₁)</code>。hₜ 是上次已接受的最大版本，rₜ₊₁ 是新读到的版本。若 rₜ₊₁&lt;hₜ，新响应是落后观察，不能使 Agent 的已知版本倒退。这个规则只约束客户端展示/采纳，不会让副本追上，也无法知道 hₜ 后是否已出现 r43。若 revision 是不同行政域的本地数字，max 没有意义，必须先建立同一顺序关系。</p>\n      <p>强一致的一个可操作性质是：若同一资源的写 W 在读 R 开始前已完成，则 R 应反映 W 或在其后的版本，可记 <code>end(W)&lt;start(R) ⇒ rev(R)≥rev(W)</code>。W/R 是资源操作，rev 是 owner 定义的全序版本。这是线性化语义的一个必要观察，不是客户端检查这条不等式就能证明服务线性化；还要考虑并发操作和完整历史。工程意义是“当前已确认”需要服务级合同。session 单调读只保证本会话不会倒退，不能替代此性质。</p>\n      <p>定义 <code>Usable(o,a)=SameResource ∧ ComparableRevision ∧ MeetsReadLevel ∧ ValidForAction</code>。o 是观察，a 是下一动作；SameResource 校对实体，ComparableRevision 校对版本域，MeetsReadLevel 表示读路径达到任务所需一致性，ValidForAction 由 owner 当前条件决定。任一项 unknown，Agent 可报告 last-known 或继续只读取证，但不能用 HTTP 200 把整个式子补成 true。这是逻辑门，不是从模型 logits 推出的“置信度”。</p>",
+        "en": "<p>Within one resource's comparable revision sequence, a session high-water mark is <code>hₜ₊₁=max(hₜ,rₜ₊₁)</code>. hₜ is the highest previously accepted version; rₜ₊₁ is the new read. If rₜ₊₁ is lower, it is a lagging observation and must not move the agent's accepted version backward. This client rule does not make a replica catch up or reveal whether r43 already exists. If revisions are local counters from different administrative domains, max has no meaning until a common order is established.</p>\n      <p>A useful property of strong consistency is that when a write W on the same resource completes before read R starts, R reflects W or a later version: <code>end(W)&lt;start(R) ⇒ rev(R)≥rev(W)</code>. W and R are resource operations; rev is an owner-defined total-order version. This is a necessary observable consequence of linearizability, not a proof of a service's full linearizability from one inequality; concurrent operations and complete histories still matter. The engineering point is that confirmed-current needs a service-level contract. Monotonic session reads only prevent this client from moving backward.</p>\n      <p>Define <code>Usable(o,a)=SameResource ∧ ComparableRevision ∧ MeetsReadLevel ∧ ValidForAction</code>. o is an observation and a the next action. SameResource checks entity, ComparableRevision checks version namespace, MeetsReadLevel checks the task's required consistency, and ValidForAction is decided under the owner's current conditions. If any term is unknown, the agent may report last-known or gather more read-only evidence, but an HTTP 200 cannot fill the whole expression with true. This is a logical gate, not a “confidence” obtained from model logits.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p><strong>状态记录：</strong>Agent 的 observation ledger 要同时存状态值、资源 revision、版本域、副本与读合同；最后收到的响应不自动覆盖最高可比版本。跨 worker 恢复要带上高水位。</p><p><strong>延迟与成本：</strong>强一致或权威读取可能更慢、跨区域不可用；低风险展示可用标注时间的最后已知值。把读一致性按动作风险选配，比所有请求强读或弱读更合理。</p><p><strong>执行：</strong>只读结论与外部效果分门。重试、通知、删除或结算须由 owner 核对当前条件和 operation ID；Agent 的“刚刚读过”不足以许可提交。</p>",
+        "en": "<p><strong>State records:</strong> the agent's observation ledger stores status value, resource revision, version namespace, replica, and read contract. The last response does not automatically overwrite the highest comparable version. Carry the high-water mark across workers.</p><p><strong>Latency and cost:</strong> strong or authoritative reads may be slower or unavailable across regions. Low-risk display can use a timestamped last-known value. Select consistency by action risk rather than forcing every request onto the strongest or weakest path.</p><p><strong>Execution:</strong> a read-only conclusion and a real effect have separate gates. Retries, notifications, deletion, or settlement need owner-side checks of current conditions and operation ID. “The agent just read it” is insufficient permission to commit.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>最新响应幻觉：</strong>10:01 的 r39 比 10:00 的 r42 更晚到，却不是更新状态。墙钟顺序不能替代资源 revision。</p><p><strong>版本数字误用：</strong>不同分区、服务或迁移前后的 revision 可能不可比；在未定义映射前，取 max 会制造伪顺序。</p><p><strong>状态单调幻觉：</strong>版本递增不保证业务状态只前进。r43 可能是撤销或更正；高水位应挡住旧版本，不挡住真实新事件。</p><p><strong>重复弱读：</strong>对落后副本连续读五次，不会自动变成权威当前读；多数副本也可能都依赖同一旧复制流。</p><p><strong>过度强读：</strong>每次 UI 刷新都要求线性化可能增加延迟和可用性损失；按下一动作的错误代价配置，而不是追求单一全局设置。</p><p><strong>读后执行竞态：</strong>即使刚拿到强读，状态仍可能在提交前变化；外部效果要 owner 条件执行。</p>",
+        "en": "<p><strong>Last-response illusion:</strong> r39 received at 10:01 is later in wall-clock arrival than r42 at 10:00, but not newer resource state. Arrival order cannot replace revision order.</p><p><strong>Version-number misuse:</strong> revisions from separate partitions, services, or migrations may be incomparable. Taking max without a mapping invents an order.</p><p><strong>Monotonic-status illusion:</strong> increasing revisions do not imply business status can only progress. r43 may correct or revoke r42. A high-water mark blocks old versions, not genuine new events.</p><p><strong>Repeated weak reads:</strong> five reads from a lagging replica do not magically become an authoritative current read. Several replicas may also share one old replication stream.</p><p><strong>Overusing strong reads:</strong> linearizable reads on every UI refresh may increase latency and reduce availability. Choose according to the loss of the next action rather than one global setting.</p><p><strong>Read-then-act race:</strong> even a strong read may be followed by a state change before commit. External effects need owner-side conditions.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ul><li>后到的 Tool 响应可能来自更旧副本；比较资源版本前先核对版本域。</li><li>session 高水位防倒退，但不证明全局当前；最后已知与当前已证实必须分开。</li><li>当前状态需要读路径合同，真实提交还需要 owner 条件与去重。</li><li>故障注入要覆盖副本滞后、不可比版本和 r43 更正，不能只测 happy path。</li></ul>",
+        "en": "<ul><li>A later tool response may come from an older replica. Check version namespace before comparing revisions.</li><li>A session high-water mark prevents backward reads but does not prove global current state. Keep last-known separate from confirmed-current.</li><li>Current-state claims need a read-path contract; real commits still need owner conditions and deduplication.</li><li>Inject replica lag, incomparable versions, and an r43 correction rather than testing only a happy path.</li></ul>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "资料与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels'>Azure Cosmos DB 官方一致性级别文档</a>：strong、bounded staleness、session、consistent prefix 与 eventual 的产品定义。本文不把这些级别归给任意 Tool。</li><li><a href='https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html'>Amazon DynamoDB 官方 Read Consistency 文档</a>：eventual 与 strong read 及适用资源的范围；具体行为只限该产品文档。</li><li><a href='https://research.google/pubs/spanner-googles-globally-distributed-database/'>Corbett 等，Spanner: Google's Globally-Distributed Database</a>：论文作者报告的外部一致性设计，作为强一致模型的一手研究参考，不是本文虚构 J-42 系统的行为证明。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9111.html'>RFC 9111 HTTP Caching</a>：协议层缓存新鲜度定义；它不能代替业务源的当前版本合同。</li></ul><p>上述链接于 2026-12-15 核验可访问。J-42、r39/r42/r43、区域切换、工具字段和所有验收规则均为教学设计；未宣称某具体产品真的发生该故障。</p>",
+        "en": "<ul><li><a href='https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels'>Official Azure Cosmos DB consistency-level documentation</a>: product definitions of strong, bounded staleness, session, consistent prefix, and eventual. These levels are not imputed to arbitrary tools.</li><li><a href='https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/HowItWorks.ReadConsistency.html'>Official Amazon DynamoDB Read Consistency documentation</a>: eventual and strong reads and which resource types support them; claims are bounded to that product.</li><li><a href='https://research.google/pubs/spanner-googles-globally-distributed-database/'>Corbett et al., Spanner: Google's Globally-Distributed Database</a>: author-reported external-consistency design, a primary research reference for strong consistency rather than evidence about the fictional J-42 system.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9111.html'>RFC 9111 HTTP Caching</a>: protocol-level cache freshness; it cannot replace a business source's current-version contract.</li></ul><p>Links were checked for accessibility on 2026-12-15. J-42, r39/r42/r43, the regional failover, tool fields, and acceptance rules are teaching design, not a claim that a particular product experienced this incident.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "本期完成与下一起点",
+        "en": "What is complete and what follows"
+      },
+      "html": {
+        "zh": "<p><strong>本期已讲完：</strong>把同一资源的多次读取放入 owner/version/replica/一致性 envelope；session 高水位防可比版本倒退；区分至少看到 r42 与“截至读取时已当前”；对不可比版本、落后副本与不可用权威读保留 unknown；外部效果仍由 owner 条件执行。它补足了过去文章中“证据对齐”和“缓存新鲜度”之间的副本语义。</p><p><strong>尚未讲完：</strong>本期的复制读取机制已闭合。真实系统是否支持 minRevision、session token、强读或条件提交要核对 owner API；跨资源事务与同时更新多个对象的快照是一道更宽的题目，本文没有假设通用解法。</p><p><strong>下一篇起点：</strong>回到 Agent 执行控制，从多个资源同时改变而单对象读取各自正确的情境出发，讨论跨资源一致性边界和任务级验收。本专题明天不续讲。</p>",
+        "en": "<p><strong>Completed today:</strong> place repeated reads of one resource in an owner, version, replica, and consistency envelope; use a session high-water mark to prevent backward acceptance of comparable revisions; separate “at least r42” from “current as of this read”; preserve unknown for incomparable versions, lagging replicas, and unavailable authoritative reads; and leave external effects to owner-side conditional execution. This fills the replica-semantics gap between earlier evidence-alignment and cache-freshness articles.</p><p><strong>Still open:</strong> this issue completes the replicated-read mechanism. Whether a real system supports minRevision, session tokens, strong reads, or conditional commits must be checked against its owner API. A snapshot spanning several simultaneously changing resources is a wider problem; no universal solution is assumed here.</p><p><strong>Next starting point:</strong> return to agent execution control with several resources changing at once while each single-object read is locally correct. The next issue examines cross-resource consistency boundaries and whole-task acceptance. This series does not continue tomorrow.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "complete",
+    "established": {
+      "zh": [
+        "读取到达时间、响应生成时间与资源 revision 顺序不同；比较前须确认同一资源和版本域",
+        "session 高水位阻止可比版本倒退，却不证明当前状态或让副本追上",
+        "按下一动作区分 last-known、monotonic read 与权威当前读，不可比或缺保证时保留 unknown",
+        "外部效果需 owner 条件与去重；故障注入覆盖落后副本、不可比版本和新 revision 更正"
+      ],
+      "en": [
+        "Read arrival, response generation, and resource revision are different orders; compare only within one resource and version namespace",
+        "A session high-water mark prevents comparable backward reads but neither proves current state nor makes replicas catch up",
+        "Choose last-known, monotonic, or authoritative-current reads by the next action; preserve unknown when versions or guarantees cannot be established",
+        "External effects need owner conditions and deduplication; tests inject lagging replicas, incomparable versions, and a later corrective revision"
+      ]
+    },
+    "next": {
+      "zh": "本专题已完成；下一篇从多个资源同时变化、各单对象读取各自正确的情境出发，讨论跨资源一致性与任务级验收。",
+      "en": "This series is complete; the next topic begins with multiple resources changing concurrently while each object read is locally correct, then examines cross-resource consistency and whole-task acceptance."
+    }
+  }
+}
