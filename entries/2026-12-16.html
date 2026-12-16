@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>两个资源各自读到最新，Agent 就能提交变更吗？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Cross-Resource Decision Consistency Internals · 第 1/1 篇</p>
+      <h1>两个资源各自读到最新，Agent 就能提交变更吗？</h1>
+      <p class="dek">从部署健康与流量路由的错位读取出发，区分单对象新鲜度、跨资源共同状态、读集验证与资源侧原子条件，最后以任务级后置条件验收。</p>
+      <div class="issue-meta"><span>2026-12-16</span><span>约 20 分钟</span><span>Cross-resource consistency / Read set / Snapshot isolation / Conditional commit / Agent verification</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>发布 Agent 的目标是“只有 v2 健康且流量已切到 v2，才向客户宣布发布成功”。10:00，部署服务回 <code>v2.healthy=true</code>、revision h7，当时路由仍指向 v1。10:01 v2 变为不健康，部署服务写 h8。10:02，独立路由控制器把流量切到 v2；Agent 此时读取路由服务，得到 <code>v2.share=100%</code>、revision r11。两次读取在各自发生时都是真实且最新的，却没有证据表明“v2 健康且承接 100% 流量”在同一时刻成立。若 Agent 把 h7 与 r11 拼在一个 prompt 里，可能发出错误的发布公告。</p>
+      <p><strong>今日命题：</strong>单对象读得新，不推出跨对象谓词为真。Agent 需要把行动前提定义为跨资源的读集，判断这些观察是否能属于同一被支持的快照；若服务没有共同快照合同，则在提交边界由能够看到相关状态的效果拥有者原子验证条件，或停止自动动作。连续再读几次可以缩小不确定窗口，却不能凭客户端拼接获得任意系统之间的原子性。最后还要读回发布、路由和通知的真实后置条件，不能把三次 HTTP 200 当任务完成。</p>
+      <p>11 月 18 日已讲过如何把不同工具结果做实体/时间/来源对齐与上下文一致性剪裁；12 月 9 日讲过 quote→reserve→purchase 的效果顺序；昨天讲过同一对象的副本读后退。本期推进到<strong>不同资源的联合决策与提交</strong>，重点在存储/效果拥有者能保证什么，而不是再教模型如何概括 JSON。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>把观察对齐升级为可执行前提</h2></header>
+        <div class="section-copy"><p>昨天的 session 高水位只能在部署对象内部阻止 h7 后又接受 h6，也只能在路由对象内部比较 r11 与 r10。h7 与 r11 分属两个版本序列，没有 <code>max(h7,r11)</code>。即使各自都是本地最新，Agent 仍需回答：它们指向同一 releaseId 吗？健康检查的有效窗口覆盖路由切换时刻吗？在发送公告时，两个事实是否仍成立？</p>
+      <p>“一致快照”有不同层级。在一个数据库事务中，MVCC 快照可让多个表的读取看到某个一致数据库版本；PostgreSQL 的隔离级别文档给出具体保证。若两个服务各管各的数据库，不能把 PostgreSQL 一个事务的保证外推。Chandy–Lamport 的分布式快照论文给出在特定消息传递模型下记录一致全局状态的方法，也不表示任意 REST/MCP 工具结果自带快照 marker。DynamoDB 事务 API 则说明同一服务内可定义多项原子操作；它不是跨所有外部系统的免费事务协调器。</p>
+      <p>对 Agent 而言，可靠路径有三类：使用共同 owner 提供的 release snapshot/readiness API；在同一事务域里读和条件写；或在没有强合同的多 owner 环境中，仅把读集当候选证据并停止高损失自动提交。选择取决于用户要的是历史报告、当前判断还是有副作用的发布公告。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：读集、快照边界与条件提交</h2></header>
+        <div class="section-copy"><h3>1. 将行动前提写成可检验联合谓词</h3><p>用户目标编译为：同一 releaseId 的 v2 部署健康，路由对目标租户的 v2 share=100%，发布政策与审批仍有效，且没有未决回滚。记录每项字段的权威 owner、资源 ID、scope、有效时间、版本和可接受一致性等级。若只是写一份“截至 10:00 的状态摘要”，不必证明公告提交时的联合谓词；若要发送客户公告，则需要。不要把 <code>healthy=true</code>、<code>share=100</code> 两个裸值当作完整前提。</p>
+      <h3>2. 构造读集并标出版本域</h3><p>读取 deployment h7、route r11、approval p4，组成 <code>readSet</code>；每条含 owner、revision、releaseId、observedAt 和原始引用。跨 owner 的 revision 不可直接排序。若所有服务投影同一个 release epoch R17，且该 epoch 的产生与传播由共同 owner 证明，可要求三个读都覆盖 R17；仅在响应里写相同字符串仍可能是服务器自述，需要信任与验证。若缺共同 epoch，就把 readSet 标为 <code>joint_state_unproven</code>，不是“每项都有值所以通过”。</p>
+      <h3>3. 区分观察一致与物理当前</h3><p>一个一致的历史 cut 表示可以把观察解释为同一允许的系统状态，不保证当前仍是该状态。反过来，10:00 的健康与 10:02 的路由各自最新，也可能没有共同 cut。先检查因果关系：路由 R11 若由发布 R10 触发，就应知道 R10 的部署/健康前提是否仍成立；若事件元数据缺失，不能让模型从时间戳猜因果。对于当前判断，优先使用发布控制面提供的原子 readiness/readback 或带条件的统一查询；若不存在，只能有界重读并给出“未证实”的结论。</p>
+      <p>一个可信的 release manifest 可以把“R17 已提交”与其依赖的部署版本 h7、路由版本 r11 绑定，Agent 再要求各投影至少包含这些版本。但这只能证明投影覆盖了 R17，不能排除 R17 后的独立健康恶化。控制面若还能给出针对同一决策点的 readiness verdict 和有效期，才有较强的公告依据；该 verdict 也仍需在提交边界重验。manifest 是资源系统提供的业务合同，不是模型为对齐时间线生成的摘要。</p>
+      <h3>4. 在提交入口重验，而非只在 prompt 里解释</h3><p>Agent 可以提议“公告成功”，host 必须将其变成规范化效果：收件人、releaseId、版本、内容摘要和允许状态。若一个 owner 同时管理部署与路由，可调用它的条件提交 API，带期望版本与审批 revision；owner 在同一原子边界检查并发送或排队公告。HTTP If-Match 展示了单目标资源的条件请求思想；跨多个独立 owner 时，分别对 A、B 做 If-Match 仍不是一个原子多资源事务。没有共同协调器时，Agent 不应宣称强保证；可暂停公告、请求人工裁决，或把业务流程改成有中间状态与补偿的协议。</p>
+      <h3>5. 结果验收覆盖整个用户目标</h3><p>即使公告服务回 accepted，还需按 operation ID 查送达/排队状态，并在同一 releaseId 下读回部署健康、路由 share 与后续回滚状态。若发送已发生但路由随后回退，历史公告无法被“回滚发布”抹掉；应发纠正通知或显式标记状态变化。报告区分 <code>announced</code>、<code>announcement_pending</code>、<code>joint_state_unknown</code> 和 <code>effect_unknown</code>。Agent 的完成判定由资源侧后置条件决定，不由语言流畅度或每个 API 的局部成功决定。</p>
+      <h3>6. 注入并发变化验证门是否真实有效</h3><p>测试 A 健康@h7 后变坏@h8、B 路由@r11 后切换、审批撤销、releaseId 不匹配、其中一个 owner 读超时、条件检查与公告提交之间的竞态，以及公告已发但回执丢失。断言系统不会用混合读集发成功公告，unknown 不会自动重发，不会把 accepted 当 delivered；若条件被 owner 拒绝，Agent 重新观察并解释原因。测试环境把通知导向 fake sink，不向真实客户发消息。</p>
+      <pre><code>need = compile_joint_predicate(user_goal)
+reads = collect_versioned_read_set(need.resources)
+if not common_snapshot_or_owner_proof(reads, need): return HOLD_JOINT_UNKNOWN
+proposal = agent.propose(need, reads)
+if not current_policy_allows(proposal): return HOLD_POLICY
+result = owner.conditional_commit(proposal, expected_versions(reads))
+return verify_release_route_and_notification(result.operation_id)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：单点真值不推出联合前提</h2></header>
+        <div class="section-copy"><p>令 <code>H(t)</code> 表示时刻 t 的 v2 健康、<code>R(t)</code> 表示目标租户在 t 的 v2 路由占比为 100%、<code>A(t)</code> 表示审批在 t 有效。动作前提是 <code>P(t)=H(t)∧R(t)∧A(t)</code>。Agent 手里可能只有 <code>H(10:00)=true</code> 与 <code>R(10:02)=true</code>；不能因此推出 <code>P(10:02)=true</code>。变量依次是健康、路由和授权，它们来自不同 owner、不同时间。这个逻辑差距是读集设计的核心，不是模型“推理不够努力”能补齐。</p>
+      <p>若动作 a 依赖资源集合 D(a)，记录每个资源读到的版本 <code>vᵢ</code>。理想的条件提交要求效果拥有者在一个原子边界判断 <code>∀i∈D(a), currentVersionᵢ=vᵢ</code>，同时核对 P 与当前授权。i 枚举部署、路由、审批等依赖；currentVersion 是提交点的权威版本。分别先查版本再发送，是多次操作，不满足这个原子条件。若没有共同 owner 或分布式事务，式子是需求而不是已实现保证，应标 <code>unsupported</code> 或使用弱化的业务流程。</p>
+      <p>任务级验收也可写作 <code>Done=R∧H∧N∧(U=0)</code>。R 是路由正确，H 是健康已验证，N 是通知已送达，U 是未对账效果数量；前三项须对应同一 releaseId 的权威后置条件。它不是把三次成功概率相乘；任何 false 或 unknown 都不允许报告“完成”。对于只读历史报告可采用较弱的“截至某时的已知状态”合同，但不能偷换成提交时刻的 Done。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>数据接口：</strong>工具结果应带 releaseId、owner、资源版本和事件来源；若业务动作确需跨资源当前判断，应设计统一 readiness API 或协调器，而不是让 LLM 从拼接的 JSON 推断一致性。</p><p><strong>延迟与可用性：</strong>统一强合同更贵也可能在分区时不可用；低风险历史报告可标时间窗口继续，高风险外发则宁可暂缓。把一致性要求绑定到下一动作，而非所有查询统一最强。</p><p><strong>运维：</strong>记录 readSet、条件拒绝原因、operation ID 与最终资源状态，才能区分读集缺口、并发变化、权限撤销与通知送达失败。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>伪共同快照：</strong>各工具都有近期 timestamp 或相同 releaseId，不保证存在同一原子读视图；需 owner 明确合同。</p><p><strong>二次读取幻觉：</strong>连续重读 A、B 可缩短间隔，A 仍可能在读 B 后变更。若要原子动作，owner 条件不可省。</p><p><strong>过度强一致：</strong>为展示昨日发布历史而等待跨区域全局一致，可能无谓增加尾延迟；按用户实际断言选择保证。</p><p><strong>多 owner 无事务：</strong>分别成功写两处也可能留下部分效果；报告 partial 并有补偿与对账 owner，不能宣称 all-or-nothing。</p><p><strong>后置条件过早：</strong>accepted、queued、delivered 是不同状态；任何未确认通知或回滚都使整个发布验收未完成。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ul><li>单对象读取各自正确，仍不足以证明跨资源联合谓词在同一时刻成立。</li><li>读集记录 owner、releaseId、版本与时间；共同快照或协调器保证必须由资源系统提供。</li><li>提交前的多次客户端检查不能代替原子条件执行；无支持时要暂缓或降级为明确的业务流程。</li><li>任务完成看路由、健康、通知及未知效果的联合后置条件，不数 HTTP 200。</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://lamport.azurewebsites.net/pubs/chandy.pdf'>Chandy 与 Lamport, Distributed Snapshots</a>：论文提出特定消息传递系统的一致全局状态记录算法；本文不声称任意 Tool API 自动实现该算法。</li><li><a href='https://www.postgresql.org/docs/current/transaction-iso.html'>PostgreSQL 官方 Transaction Isolation 文档</a>：单数据库事务的快照与序列化级别，是作用域明确的产品能力，不外推到独立服务。</li><li><a href='https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html'>DynamoDB 官方 Transaction APIs 文档</a>：同一服务内多项事务操作的产品合同；不代表跨任意系统有原子提交。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1'>RFC 9110 §13.1.1 If-Match</a>：目标资源条件请求的协议机制；两个独立 If-Match 不是一个分布式事务。</li></ul><p>上述链接于 2026-12-16 核验可访问。v2 部署、健康时间线、releaseId 和通知流程是教学情境；统一 readiness、读集和验收门为编辑性工程设计，未声称某具体产品已提供。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>本期完成与下一起点</h2></header>
+        <div class="section-copy"><p><strong>本期已讲完：</strong>从健康与路由的错位读取定义跨资源联合前提，区分单资源新鲜度、历史一致 cut 和提交时当前状态；读集保留 owner/版本/时间，缺共同快照时不把 JSON 拼接成已证实事实；原子条件由资源侧提供，任务完成由联合后置条件验收。</p><p><strong>尚未讲完：</strong>本专题的读集、条件提交与任务验收已闭合。真实系统是否提供统一 release epoch、跨资源事务、条件 API 或补偿协议，必须逐项核对 owner；本文未给任意独立服务发明通用原子性。不同组织间的数据一致性是更广的后续问题。</p><p><strong>下一篇起点：</strong>回到 LLM 与 Agent 的交界，讨论模型在长工具轨迹里如何利用带版本的观察而不把上下文中的旧状态误当当前事实。本专题明天不续讲。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Cross-Resource Decision Consistency Internals · Part 1 of 1</p>
+      <h1>Both Resource Reads Were Current. Can the Agent Commit the Change?</h1>
+      <p class="dek">Start with misaligned deployment-health and traffic-routing reads. Separate per-object freshness from joint state, read-set validation from atomic conditions, and final task acceptance from individual API success.</p>
+      <div class="issue-meta"><span>2026-12-16</span><span>20 min read</span><span>Cross-resource consistency / Read set / Snapshot isolation / Conditional commit / Agent verification</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>A release agent is told to announce success only when v2 is healthy and traffic has moved to v2. At 10:00 the deployment service returns <code>v2.healthy=true</code> at revision h7, while routing still points to v1. At 10:01 v2 becomes unhealthy and deployment records h8. At 10:02 an independent router moves traffic to v2. The agent then reads <code>v2.share=100%</code> at routing revision r11. Each read was true and current when taken, yet no evidence establishes that “v2 healthy and serving 100%” held at one time. Concatenating h7 and r11 in a prompt could make the agent announce a failed release as successful.</p>
+      <p><strong>Today's proposition:</strong> fresh single-object reads do not establish a cross-object predicate. An agent needs an action-specific read set and a contract for whether its observations can belong to one supported snapshot. If services provide no common snapshot, a capable effect owner must atomically validate relevant conditions at commit, or the agent must hold the automatic action. Repeating reads can narrow an uncertainty window but cannot create atomicity across arbitrary systems by client-side assembly. Afterward, resource-side readback of release, route, and notification postconditions accepts the whole task; three HTTP 200s do not.</p>
+      <p>November 18 covered entity, time, and provenance alignment of tool results for working context. December 9 covered quote→reserve→purchase effect sequencing. Yesterday covered backward replica reads for one object. This issue moves to <strong>joint decisions and commits across resources</strong>, asking what storage and effect owners can guarantee rather than how a model summarizes JSON.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Upgrade aligned observations to an executable premise</h2></header>
+        <div class="section-copy"><p>Yesterday's session high-water mark prevents accepting h6 after h7 within the deployment object and r10 after r11 within the routing object. h7 and r11 belong to different version sequences; there is no meaningful <code>max(h7,r11)</code>. Even if each is locally latest, the agent still needs to know whether they refer to one releaseId, whether health evidence covers the route-change time, and whether both facts remain true when the announcement is sent.</p>
+      <p>“Consistent snapshot” has several scopes. Inside one database transaction, MVCC can let reads across tables see a consistent database version; PostgreSQL's isolation documentation specifies its concrete guarantees. If two services own separate databases, a PostgreSQL transaction cannot simply be presumed across them. Chandy and Lamport's distributed-snapshot paper describes recording consistent global state under a particular message-passing model; it does not put snapshot markers in arbitrary REST or MCP tool results. DynamoDB transaction APIs illustrate multi-item atomic operations within one service, not a free transaction coordinator across every external system.</p>
+      <p>For an agent, three paths are defensible: use a common owner's release-snapshot or readiness API; read and conditionally write inside one transaction domain; or, with independent owners and no strong contract, treat the read set as candidate evidence and hold a high-loss automatic commit. The path depends on whether the user wants a historical report, a current judgment, or an announcement with a real side effect.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: read set, snapshot boundary, conditional commit</h2></header>
+        <div class="section-copy"><h3>1. State an executable joint predicate</h3><p>Compile the user goal into: v2 deployment healthy for the same releaseId; v2 traffic share 100% for the target tenant; release policy and approval still valid; no unresolved rollback. For each field record authoritative owner, resource ID, scope, validity time, version, and required consistency level. A report that says “status as of 10:00” may not need the joint predicate to hold at announcement commit. Sending a customer announcement does. Two bare values, healthy=true and share=100, are not a complete precondition.</p>
+      <h3>2. Build a read set with version domains</h3><p>Collect deployment h7, route r11, and approval p4 into a readSet; each entry carries owner, revision, releaseId, observedAt, and a raw reference. Revisions from distinct owners cannot be directly sorted. If all projections derive from one release epoch R17 and a trusted common owner proves that epoch's creation and propagation, the agent may require reads to cover R17. Matching strings in responses alone are still self-assertions and need a trust contract. Without a common epoch, classify the read set as joint_state_unproven, not “all fields present, therefore passed.”</p>
+      <h3>3. Separate a consistent observation from physical current state</h3><p>A consistent historical cut means observations can be interpreted as one allowed system state. It does not show the state is still current. Conversely, health at 10:00 and routing at 10:02 can each have been fresh at their own read time without sharing a cut. Check causal dependencies: if route R11 was triggered by release R10, establish whether R10's deployment and health conditions still held. When event metadata is absent, do not ask the model to infer causality from timestamps. For a current judgment, prefer the release control plane's atomic readiness/readback or a unified conditional query. Without one, bounded rereads can help diagnosis, but the result remains unproven.</p>
+      <p>A trusted release manifest could bind “R17 committed” to its required deployment revision h7 and route revision r11. The agent can then require projections to include at least those revisions. That proves only that both projections cover R17; it cannot exclude an independent health failure after R17. A stronger announcement premise needs a readiness verdict from a control plane able to inspect the relevant state at one decision boundary, with an explicit validity contract. Even that verdict must be revalidated at commit if it can expire or be revoked. The manifest is a business contract supplied by the resource system, not a model-generated summary that happens to align timestamps.</p>
+      <h3>4. Revalidate at commit, not just in a prompt</h3><p>The agent may propose “announce success.” The host turns it into a canonical effect: recipients, releaseId, version, content digest, and permitted state. If one owner controls deployment and routing, invoke its conditional commit API with expected versions and approval revision. That owner checks and sends or queues within one atomic boundary. HTTP If-Match illustrates a condition on one target resource. Separate If-Match calls to owners A and B do not form one atomic multi-resource transaction. Without a common coordinator, the agent must not claim the strong guarantee. It may hold announcement, request human adjudication, or use a business workflow with explicit intermediate states and compensation.</p>
+      <h3>5. Accept the whole user goal through readback</h3><p>Even if the announcement service returns accepted, query delivery or queue state by operation ID, and read back deployment health, route share, and later rollback state for the same releaseId. If an announcement was sent and routing later rolled back, “roll back release” cannot erase the historical message; send a correction or explicitly mark changed state. Reports distinguish announced, announcement_pending, joint_state_unknown, and effect_unknown. The agent's terminal verdict comes from resource-side postconditions, not fluent prose or each API's local success.</p>
+      <h3>6. Inject concurrent change to test the actual gate</h3><p>Test healthy h7 followed by unhealthy h8, route r11 changing, approval revocation, releaseId mismatch, one owner timing out, a race between condition check and announcement commit, and an announcement sent whose acknowledgement is lost. Assert that mixed read sets never produce a success announcement, unknown effects are not blindly resent, and accepted is not treated as delivered. When the owner rejects a condition, the agent observes again and explains the failed premise. Use a fake notification sink; do not contact real customers.</p>
+      <pre><code>need = compile_joint_predicate(user_goal)
+reads = collect_versioned_read_set(need.resources)
+if not common_snapshot_or_owner_proof(reads, need): return HOLD_JOINT_UNKNOWN
+proposal = agent.propose(need, reads)
+if not current_policy_allows(proposal): return HOLD_POLICY
+result = owner.conditional_commit(proposal, expected_versions(reads))
+return verify_release_route_and_notification(result.operation_id)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: separate local truth from a joint premise</h2></header>
+        <div class="section-copy"><p>Let <code>H(t)</code> mean v2 healthy at time t, <code>R(t)</code> mean 100% v2 traffic for the target tenant at t, and <code>A(t)</code> mean approval valid at t. The action premise is <code>P(t)=H(t)∧R(t)∧A(t)</code>. The agent may have only <code>H(10:00)=true</code> and <code>R(10:02)=true</code>. Those facts do not imply <code>P(10:02)=true</code>. The variables are health, routing, and authority, observed through different owners at different times. That logical gap is the reason for a read set; more model reasoning cannot fill it with evidence.</p>
+      <p>For action a, let D(a) be its dependent resources and vᵢ the version read from each. An ideal conditional commit has an effect owner check <code>∀i∈D(a), currentVersionᵢ=vᵢ</code> in one atomic boundary, along with P and current authority. i ranges over deployment, route, approval, and other dependencies; currentVersion is authoritative at commit. Checking versions separately and then sending is several operations, not this atomic condition. Without a common owner or distributed transaction, the formula is a requirement rather than an implemented guarantee. Mark it unsupported or use a weaker business workflow.</p>
+      <p>Whole-task acceptance can be written <code>Done=R∧H∧N∧(U=0)</code>. R means route correct, H means health verified, N means notification delivered, and U counts unreconciled effects. The first three are authoritative postconditions for the same releaseId. This is not a product of three success probabilities. Any false or unknown term prevents a completed verdict. A read-only historical report can use a weaker “known as of time” contract, but must not be relabeled Done at commit time.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Data interfaces:</strong> tool outputs need releaseId, owner, resource version, and event provenance. When an action truly needs a cross-resource current judgment, design a unified readiness API or coordinator rather than asking an LLM to infer consistency from concatenated JSON.</p><p><strong>Latency and availability:</strong> a unified strong contract costs more and may be unavailable during partitions. A low-risk historical report can continue with an explicit time window; a high-risk external announcement may need to hold. Bind consistency requirements to the next action rather than giving every query the strongest setting.</p><p><strong>Operations:</strong> retain the readSet, condition-rejection reason, operation ID, and final resource state. This distinguishes an evidence gap, concurrent change, authority withdrawal, and notification-delivery failure.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Fake shared snapshot:</strong> recent timestamps or the same releaseId in each response do not alone prove one atomic read view. The owner must define the contract.</p><p><strong>Double-read illusion:</strong> rereading A then B narrows the interval, but A can change after B is read. An atomic effect still needs owner-side conditions.</p><p><strong>Overusing strong consistency:</strong> waiting for a global cross-region guarantee to display yesterday's release history may add unnecessary tail latency. Choose by the claim being made.</p><p><strong>Independent owners:</strong> two individually successful writes can leave a partial effect. Report partial with a compensation and reconciliation owner rather than claim all-or-nothing.</p><p><strong>Premature postcondition:</strong> accepted, queued, and delivered are different states. Any unconfirmed notification or rollback leaves whole-task acceptance open.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ul><li>Individually correct object reads do not prove a joint predicate held at one time.</li><li>A read set retains owner, releaseId, version, and time; shared-snapshot or coordinator guarantees must come from the resource system.</li><li>Repeated client preflight cannot replace atomic conditional execution. Hold or adopt an explicit weaker workflow when unsupported.</li><li>Whole-task completion needs joint route, health, notification, and unknown-effect postconditions, not a count of HTTP 200s.</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://lamport.azurewebsites.net/pubs/chandy.pdf'>Chandy and Lamport, Distributed Snapshots</a>: an author paper on recording consistent global state in a specified message-passing system. Arbitrary tool APIs are not claimed to implement it.</li><li><a href='https://www.postgresql.org/docs/current/transaction-iso.html'>Official PostgreSQL Transaction Isolation documentation</a>: snapshot and serializable behavior within one database transaction, a scoped product capability rather than a cross-service promise.</li><li><a href='https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis.html'>Official DynamoDB Transaction APIs documentation</a>: a product contract for multi-item transactions within that service, not atomic commit across arbitrary systems.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1'>RFC 9110 §13.1.1 If-Match</a>: conditional requests on a target resource. Two independent If-Match calls do not form a distributed transaction.</li></ul><p>Links were checked for accessibility on 2026-12-16. The v2 deployment, health timeline, releaseId, and announcement workflow are a teaching scenario. Unified readiness, read sets, and acceptance gates are editorial engineering designs, not claims about a current product.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>What is complete and what follows</h2></header>
+        <div class="section-copy"><p><strong>Completed today:</strong> define a cross-resource joint premise from misaligned health and routing reads; separate single-resource freshness, a consistent historical cut, and current state at commit; preserve owner, version, and time in a read set; do not turn concatenated JSON into proven joint truth without a shared snapshot; require resource-side atomic conditions and joint postconditions for whole-task acceptance.</p><p><strong>Still open:</strong> this issue completes the read-set, conditional-commit, and task-acceptance mechanism. A real system's unified release epoch, cross-resource transaction, conditional API, or compensation protocol must be checked with its owners. No generic atomicity is invented for arbitrary independent services. Consistency across organizations is a broader future topic.</p><p><strong>Next starting point:</strong> return to the LLM and agent boundary to ask how a model uses versioned observations along a long tool trajectory without promoting old context state to current fact. This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-15.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">第二次 Tool 读取反而更旧，Agent 该信哪个状态？</strong><strong data-nav-language="en" hidden>The Second Tool Read Is Older. Which State Should the Agent Trust?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>

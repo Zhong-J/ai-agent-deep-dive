@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-15",
-  "latestIssueDate": "2026-12-15",
+  "generatedAt": "2026-12-16",
+  "latestIssueDate": "2026-12-16",
   "completedTopics": [
+    "agent-cross-resource-readset-commit-consistency",
     "agent-replicated-read-monotonicity-current-state-gates",
     "llm-tool-choice-constrained-decoding-action-risk",
     "long-running-agent-version-migration-shadow-release-gates",
@@ -42,6 +43,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "cross-resource-decision-consistency-internals",
     "replicated-observation-internals",
     "llm-to-tool-decoding-internals",
     "long-running-agent-version-cutover-internals",
@@ -82,6 +84,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-16",
+      "topicId": "agent-cross-resource-readset-commit-consistency",
+      "seriesId": "cross-resource-decision-consistency-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-15",
       "topicId": "agent-replicated-read-monotonicity-current-state-gates",
