@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-17",
-  "latestIssueDate": "2026-12-17",
+  "generatedAt": "2026-12-18",
+  "latestIssueDate": "2026-12-18",
   "completedTopics": [
+    "agent-derived-memory-invalidation-readtime-validation",
     "llm-kv-cache-stale-tool-observation-supersession",
     "agent-cross-resource-readset-commit-consistency",
     "agent-replicated-read-monotonicity-current-state-gates",
@@ -44,6 +45,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "derived-memory-invalidation-internals",
     "llm-context-state-supersession-internals",
     "cross-resource-decision-consistency-internals",
     "replicated-observation-internals",
@@ -86,6 +88,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-18",
+      "topicId": "agent-derived-memory-invalidation-readtime-validation",
+      "seriesId": "derived-memory-invalidation-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-17",
       "topicId": "llm-kv-cache-stale-tool-observation-supersession",
