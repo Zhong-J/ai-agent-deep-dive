@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-18",
-  "latestIssueDate": "2026-12-18",
+  "generatedAt": "2026-12-19",
+  "latestIssueDate": "2026-12-19",
   "completedTopics": [
+    "llm-speculative-decoding-tool-call-commit-boundary",
     "agent-derived-memory-invalidation-readtime-validation",
     "llm-kv-cache-stale-tool-observation-supersession",
     "agent-cross-resource-readset-commit-consistency",
@@ -45,6 +46,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "speculative-decoding-agent-boundary-internals",
     "derived-memory-invalidation-internals",
     "llm-context-state-supersession-internals",
     "cross-resource-decision-consistency-internals",
@@ -88,6 +90,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-19",
+      "topicId": "llm-speculative-decoding-tool-call-commit-boundary",
+      "seriesId": "speculative-decoding-agent-boundary-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-18",
       "topicId": "agent-derived-memory-invalidation-readtime-validation",
