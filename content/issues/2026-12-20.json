@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-20",
+  "slug": "agent-turn-observation-barrier-streamed-action-fencing",
+  "readingMinutes": 20,
+  "topicId": "agent-turn-observation-barrier-streamed-action-fencing",
+  "series": {
+    "id": "agent-turn-event-ordering-internals",
+    "title": {
+      "zh": "Agent Turn Event Ordering Internals",
+      "en": "Agent Turn Event Ordering Internals"
+    },
+    "part": 1,
+    "total": 1,
+    "complete": true
+  },
+  "title": {
+    "zh": "第二个 Tool 还没返回，模型写好的动作能先执行吗？",
+    "en": "The Second Tool Has Not Replied. Can the Agent Run Its Drafted Action?"
+  },
+  "dek": {
+    "zh": "从并行库存与授权读取、晚到拒绝和流式 Tool Call 出发，设计观察 barrier、turn epoch、输入快照绑定、动作 fence 与可重放事件序。",
+    "en": "Use parallel stock and authority reads, a late denial, and streamed tool output to derive observation barriers, turn epochs, input-snapshot binding, action fences, and replayable event order."
+  },
+  "tags": [
+    "Agent turn",
+    "Event ordering",
+    "Streaming",
+    "Observation barrier",
+    "Action fencing"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>用户让 Agent 在库存充足且当前权限允许时提交订单。运行时并行调用库存工具 A 与授权工具 B。A 先回“库存 8 件”；模型基于这条结果开始流式生成 <code>place_order</code> 的工具调用。B 晚半秒回“批准已撤销”。如果 broker 在看到完整 JSON 后立刻执行，而不检查模型输入是否覆盖 B，订单就可能在拒绝到达后仍发出。若把 B 的文本插进正在进行的生成，也不能假设已经生成的前缀因此被重算。</p>\n      <p><strong>今日命题：</strong>一次 Agent turn 需要可追溯的观察边界：哪些工具结果在模型生成前进入了输入快照，哪些仍 pending，哪些在流式生成期间才到达。模型提议绑定该快照和 turn epoch；必需依赖未满足时，提议只能暂存。晚到结果若改变动作前提，应使旧提议失效并启动新 epoch。只有完整、基于有效观察集的调用经过当下政策与效果拥有者的条件门，才能提交真实动作。事件日志保留实际到达和采纳顺序，供重放定位分歧。</p>\n      <p>9 月 17 日讲过并行工具的 DAG、join 与容量；9 月 18–19 日讲过超时、幂等与持久工作流；昨天讲过推理服务器内部 draft token 不能预执行。本期聚焦这些边界之间<strong>尚未封口的竞态</strong>：工具结果与正式模型流并发时，什么时候算“模型已经看过”，什么时候算“动作可以分发”。</p>",
+        "en": "<p>A user asks an agent to place an order only if stock is sufficient and current authority permits it. The runtime starts inventory tool A and authorization tool B in parallel. A returns “eight units available” first, and the model begins streaming a <code>place_order</code> call from that result. Half a second later B returns “approval revoked.” If the broker dispatches when it sees complete JSON without checking whether B was in the model's input, the order may be sent after the denial arrives. Inserting B's text into an ongoing generation does not retroactively recompute the prefix already produced.</p>\n      <p><strong>Today's proposition:</strong> an agent turn needs an auditable observation boundary: which tool results entered the model's input snapshot before generation, which remained pending, and which arrived during streaming. A proposal is bound to that snapshot and turn epoch. If required dependencies are unsettled, it can only be provisional. A late result that changes action preconditions invalidates the old proposal and starts a new epoch. Only a complete call based on a valid observation set, checked against current policy and the effect owner's conditions, may commit a real action. The event log preserves actual arrival and adoption order for replay and diagnosis.</p>\n      <p>September 17 covered parallel-tool DAGs, joins, and capacity. September 18–19 covered timeouts, idempotency, and durable workflows. Yesterday covered why internal draft tokens from inference serving cannot be pre-executed. This issue focuses on the <strong>race still open between those layers</strong>: when tool results and official model output are concurrent, when has the model actually seen a result, and when may an action dispatch?</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "把并行 Join 接到模型输入快照",
+        "en": "Connect parallel joins to a model input snapshot"
+      },
+      "html": {
+        "zh": "<p>工具 A/B 的并行调度与模型生成是不同阶段。库存“8”对订单是必要但不充分；授权结果是硬前提。DAG 可以规定两条 read 都完成后 <code>join=all_success</code> 才形成可提交决策，也可以允许模型先写内部草稿以掩盖等待时间，但草稿不能触发效果。关键是把 <code>requiredEvidence={stock,authority}</code> 写在行动合同里，不能由模型看到 A 后自己宣布 B “不重要”。</p>\n      <p>Lamport 的事件排序论文区分消息发生的因果先后与单纯墙钟比较；本文借用这个思路记录 <code>ToolStarted</code>、<code>ToolResultRecorded</code>、<code>ModelInputSealed</code>、<code>ProposalCompleted</code> 和 <code>EffectCommitted</code> 的依赖。Temporal 官方确定性文档说明持久工作流重放时控制流必须与记录历史兼容；本篇的 turn epoch/fence 是编辑性 Agent 设计，不是 Temporal 自动提供的工具协议。</p>\n      <p>还有两种“完成”要分开：B 的网络响应到达某个进程，不等于结果已持久写入该 turn 的事件史；模型输出最后一个右花括号，不等于 Tool Call 协议事件已完整，也不等于政策允许提交。一个可重放系统应明确每层的提交记录，而不是让最先到的 callback 决定业务动作。</p>",
+        "en": "<p>Parallel scheduling of tools A and B is distinct from model generation. “Eight units” is necessary but insufficient for an order; authority is a hard precondition. A DAG may require both reads to complete with <code>join=all_success</code> before a committable decision exists. It may also let the model prepare an internal proposal early to hide waiting time, but that proposal cannot cause an effect. Put <code>requiredEvidence={stock,authority}</code> in the action contract. The model must not declare B irrelevant merely because it saw A first.</p>\n      <p>Lamport's event-ordering paper separates causal order from comparing wall-clock timestamps. We borrow that lens to record dependencies among ToolStarted, ToolResultRecorded, ModelInputSealed, ProposalCompleted, and EffectCommitted. Temporal's official determinism documentation describes how replayable workflow control flow relates to recorded history. Turn epochs and fences here are editorial agent design, not a tool protocol automatically supplied by Temporal.</p>\n      <p>Two meanings of “finished” also matter. B's network response reaching a worker is not the same as its result being durably recorded in this turn's event history. The final JSON brace of streamed model text is not necessarily a complete tool-call protocol event, and neither is policy approval. Replayable systems name and record each boundary rather than letting whichever callback arrived first determine business action.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "机制：观察 Barrier、Epoch 与动作 Fence",
+        "en": "Mechanism: observation barrier, epoch, and action fence"
+      },
+      "html": {
+        "zh": "<h3>1. 给工具结果与模型输入各自编号</h3><p>每个并行调用有稳定 call ID、尝试 ID、所属 goalVersion/turn ID 和待满足的依赖。工具结果先写成不可变事件，带来源 revision、错误分类和记录序号；只有持久写入后才可进入下一次模型输入。组装器选择一个明确的事件位置 e17，封存 <code>inputSnapshotHash</code> 与 included result IDs，生成模型调用 epoch 4。后到的 B 即使发生在 epoch 4 生成期间，也不自动变成模型“已看见”的事实。</p>\n      <h3>2. 默认在必需 Join 后再生成可提交提议</h3><p>对 <code>place_order</code>，库存与权限都是必需依赖，B pending 时不能形成可提交订单。最简单实现等 A/B 都终态，再封存输入、调用模型、解析完整 Tool Call。若 B 超时，状态是 authority_unknown，不是 permission=true；可转人工或等待有界重试。A 的库存也要带版本和仓库 scope，不能因它先返回就当下单许可。</p>\n      <h3>3. 允许早生成时给提议挂“待验证”标签</h3><p>为减少延迟，模型可基于 A 和“B 尚未返回”的明确占位先生成方案，但 broker 将它标为 <code>provisional(epoch4, deps={A,B})</code>，不得分发。B 回来若是允许且与提议预期一致，仍须用当前资源版本、政策和批准核对；若 B 拒绝，丢弃 epoch 4 的购买提议，封存包含 B 的新输入并启动 epoch 5。不能在旧输出后拼一句“不过权限拒绝了”就声称旧工具调用已被撤销。</p>\n      <p>新 epoch 不是在旧 stream 的末尾补一句解释。模型已采样的 token 依赖 epoch 4 的输入，不能被 B 的晚到结果反向改写。运行时可取消旧生成、以新快照重新请求，或把旧文本保留为不可执行的审计草稿；对用户可展示“方案重新核验中”，避免先显示一个确定订单再静默改口。早生成带来的低延迟要与被丢弃的 token 和用户可见反复衡量。</p>\n      <h3>4. 用动作 Fence 防晚到结果与旧 worker 交叉</h3><p>提交入口带 goalVersion、turn epoch、inputSnapshotHash、依赖结果版本和 operation ID。broker 用原子 compare-and-set 检查该 epoch 仍是当前可提交 epoch、所有依赖已终态且当前政策允许；检查失败则拒绝旧候选。若旧 worker 在 fence 后才醒来，其 epoch 不再有效，不能继续分发。主机 fence 仍有到远端效果之间的竞态，效果拥有者需按 operation ID 去重并核对授权/资源 revision；撤销不能只靠 prompt 更新。</p>\n      <h3>5. 取消流不等于撤销外部世界</h3><p>B 拒绝到达时可停止模型 stream、释放后续计算，并向 UI 标注“旧草稿已失效”。gRPC 官方取消指南描述客户端/服务器取消传播机制；它不保证已执行的远端业务效果倒回。若操作尚未越过 owner commit，可确定不发送；若已发送但回执未知，进入 reconcile，不能按“cancel 成功”自动重试或声称未下单。工具结果、模型 stream 和效果状态各有独立终态。</p>\n      <h3>6. 在不同完成顺序下重放与评测</h3><p>构造 A→B、B→A、A 成功/B 超时、B 拒绝但模型先输出完整 JSON、B 到达后旧 worker 迟醒、效果 owner 已提交但 ack 丢失等顺序。记录输入快照、模型版本/输出、结果录入序、epoch 失效与 owner operation ID。重放用记录的边界事件保持同一控制决策；若新模型重算，标为隔离再执行而非昨天的历史重放。断言未满足 join 时零真实效果、旧 epoch 不可提交、未知效果有对账 owner，最终按资源读回验收。</p>\n      <p>测试还应把“网络先到”和“日志先落盘”拆开：两个 worker 同时报告结果时，只有持久事件序及输入封存记录能说明某次模型到底看见哪一条。若重放时改按墙钟排序，可能制造原执行没有的依赖。审计记录既要有每个事件的因果父节点，也要有实际采纳的序号；哈希保证记录未被改动，不证明遗漏的事件不存在。</p>\n      <pre><code>log(ToolResultRecorded(A, stock_rev))\nif required(B) and not terminal(B): proposal = PROVISIONAL\nsnapshot = seal_input(accepted_result_ids, turn_epoch)\nproposal = generate_or_continue(snapshot)\non ToolResultRecorded(B, denied): invalidate(proposal.epoch)\nif not fence_current(proposal.epoch, snapshot, dependencies): return HOLD\nreturn owner.conditional_commit(proposal, operation_id)</code></pre>",
+        "en": "<h3>1. Number tool results and model inputs separately</h3><p>Each parallel call has a stable call ID, attempt ID, goalVersion and turn ID, and declared dependency. Persist the result as an immutable event with source revision, error class, and record sequence before it can enter model input. The assembler selects a definite event position e17, seals an inputSnapshotHash and included result IDs, and starts model epoch 4. A late B arriving while epoch 4 generates does not retroactively become a fact the model saw.</p>\n      <h3>2. Default to a required join before a committable proposal</h3><p>For place_order, stock and authority are required dependencies. No committable order exists while B is pending. The simplest implementation waits for both terminal results, seals input, invokes the model, and parses the complete tool call. B timing out yields authority_unknown, not permission=true; a bounded retry or human path may follow. A's inventory also needs revision and warehouse scope; its earlier arrival does not grant purchase permission.</p>\n      <h3>3. Label early generation provisional</h3><p>To hide latency, a model may draft from A plus an explicit “B pending” placeholder. The broker labels it <code>provisional(epoch4, deps={A,B})</code> and cannot dispatch it. If B eventually permits and the proposal still matches the evidence, current resource versions, policy, and approval must still be checked. If B denies, discard epoch 4's purchase proposal, seal a new input including B, and start epoch 5. Appending “however authority denied” after old output does not undo an old tool call.</p>\n      <p>A new epoch is not a sentence appended to the old stream. Already sampled tokens depended on epoch 4's input; B's late response cannot rewrite them backward. The runtime can cancel old generation and issue a fresh request from the new snapshot, or retain old text only as a non-executable audit draft. A user interface can say “revalidating the plan” instead of briefly displaying a definite order and silently changing it. The latency saved by early generation must be weighed against discarded tokens, repeated work, and visible reversals. For side-effecting calls, those costs are usually preferable to allowing a stale proposal to escape.</p>\n      <h3>4. Fence stale workers and late results</h3><p>Dispatch carries goalVersion, turn epoch, inputSnapshotHash, dependency result versions, and operation ID. The broker atomically compares whether this is still the current committable epoch, all dependencies are terminal, and current policy permits the effect. A failed check rejects the old proposal. An old worker waking after the fence is advanced cannot dispatch. There is still a race between host fence and remote commit, so the effect owner deduplicates by operation ID and checks authority and resource revision. A prompt update alone cannot enforce revocation.</p>\n      <h3>5. Stream cancellation is not undoing the world</h3><p>When B denies, the host may stop the model stream, save compute, and mark the visible draft invalid. The official gRPC cancellation guide describes propagation of cancellation through a call; it does not guarantee reversal of a business effect already executed elsewhere. If the operation never crossed owner commit, the host can know it did not send. If dispatched with unknown acknowledgement, reconcile; a successful cancel call is not permission to retry or claim “no order.” Tool result, model stream, and effect each have separate terminal states.</p>\n      <h3>6. Replay and evaluate varied completion orders</h3><p>Inject A→B, B→A, A success/B timeout, B denial after the model emitted complete JSON, a stale worker waking after B, and owner commit with lost acknowledgement. Record sealed input, model version and output, result-record order, epoch invalidation, and owner operation ID. A control replay feeds recorded boundary events in the same order. Re-running a new model is labeled isolated re-execution rather than historical replay. Assert zero real effects before the join, no stale-epoch dispatch, a reconciliation owner for unknown effects, and resource readback for final acceptance.</p>\n      <p>Tests should also separate “arrived on the network first” from “durably recorded first.” When two workers report results concurrently, only the event sequence and input-seal record establish what one model invocation saw. A replay that sorts by wall-clock time may invent a dependency absent in the original execution. Keep causal parent IDs as well as the actual adoption sequence. A hash can detect changed recorded bytes; it cannot prove that a missing boundary event was never produced. Negative tests should remove or duplicate a result event and require an explicit gap or idempotent handling rather than a plausible reconstructed story.</p>\n      <pre><code>log(ToolResultRecorded(A, stock_rev))\nif required(B) and not terminal(B): proposal = PROVISIONAL\nsnapshot = seal_input(accepted_result_ids, turn_epoch)\nproposal = generate_or_continue(snapshot)\non ToolResultRecorded(B, denied): invalidate(proposal.epoch)\nif not fence_current(proposal.epoch, snapshot, dependencies): return HOLD\nreturn owner.conditional_commit(proposal, operation_id)</code></pre>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：输入版本与提交不变量",
+        "en": "Essential mathematics: input versions and commit invariant"
+      },
+      "html": {
+        "zh": "<p>令 <code>D(a)</code> 为动作 a 必需的观察集合，<code>Sₑ</code> 为 epoch e 封存的输入结果 ID 集。可提交的必要条件之一是 <code>D(a)⊆Sₑ</code>，且这些结果均已终态、在所需 scope 与版本下可用。D(a) 由业务合同定义，Sₑ 是模型实际看到的快照；如果 B 未进入 Sₑ，模型输出再完整也不满足此式。随后仍需当前权限和 owner 条件，集合包含关系不是授权。</p>\n      <p>给提议 p 绑定 <code>Bind(p)=H(goalVersion,e,Sₑ,versions)</code>，H 是稳定摘要，versions 含工具/政策/资源版本。提交时比较 <code>Bind(p)=CurrentBind</code>，并原子确认 e 仍是当前 epoch。摘要只检验绑定是否被替换，不能证明 Sₑ 内证据为真；B 晚到且否决时，CurrentBind 变化，旧 p 必须失效。若业务决策允许某些无关结果晚到，可只把真正影响 a 的依赖纳入 Bind，避免每个通知都让所有工作停顿。</p>\n      <p>真实效果门可简写为 <code>Commit=Ready∧CurrentEpoch∧Authorized∧OwnerCondition</code>。Ready 是依赖终态且输入覆盖，CurrentEpoch 是未失效提议，Authorized 是当前政策/批准，OwnerCondition 是资源侧原子检查；任一 unknown 不算 true。此式是四个逻辑前提，不是四个成功概率相乘。它解释了为什么“流式 JSON 已完整”只能满足提议构造，不能推出可提交。</p>",
+        "en": "<p>Let <code>D(a)</code> be the observations required by action a, and <code>Sₑ</code> the result IDs sealed into model input for epoch e. A necessary committability condition is <code>D(a)⊆Sₑ</code>, with those results terminal and usable under required scope and version. D(a) comes from the business contract; Sₑ is what the model actually saw. If B is absent from Sₑ, even a complete model output fails this condition. Current authority and owner conditions remain separate; set inclusion is not authorization.</p>\n      <p>Bind proposal p with <code>Bind(p)=H(goalVersion,e,Sₑ,versions)</code>, where H is a stable digest and versions include tool, policy, and resource versions. At dispatch, compare <code>Bind(p)=CurrentBind</code> and atomically establish that e is the active epoch. The digest shows that the binding was not silently substituted; it does not make evidence in Sₑ true. When late B denies, CurrentBind changes and old p is invalid. If the business decision permits irrelevant results to arrive later, include only actual dependencies of a in Bind so every notification does not halt the entire task.</p>\n      <p>Write the real-effect gate compactly as <code>Commit=Ready∧CurrentEpoch∧Authorized∧OwnerCondition</code>. Ready means terminal dependencies covered by input; CurrentEpoch means the proposal remains valid; Authorized means current policy and approval; OwnerCondition means an atomic resource-side check. Unknown on any term is not true. This is a conjunction of four obligations, not a multiplication of success probabilities. It explains why “streamed JSON is complete” finishes only proposal construction, not permission to commit.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p><strong>延迟：</strong>等待所有必需观察会增加首个可提交动作时间；早生成可掩盖一部分等待，但失效草稿会浪费 token。按任务风险选择，不让性能优化跳过 join。</p><p><strong>审计：</strong>记录输入快照与工具结果采纳序，才能知道模型是否看过晚到拒绝。单纯 trace 时间戳无法代替封存事件位置。</p><p><strong>安全：</strong>host epoch fence 和 owner 条件分别挡旧提议与远端状态竞态；取消 stream 不能撤回已发生的外部效果。</p>",
+        "en": "<p><strong>Latency:</strong> waiting for required observations delays the first committable action. Early generation can hide some wait but wastes tokens when invalidated. Choose by task risk without letting a speed optimization bypass the join.</p><p><strong>Audit:</strong> record the sealed input and adopted tool-result order to know whether the model saw a late denial. Trace timestamps alone do not replace a sealed event position.</p><p><strong>Safety:</strong> the host epoch fence rejects stale proposals; owner conditions address remote-state races. Canceling a stream cannot reverse an external effect already committed.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>过早流式分发：</strong>完整 JSON 可能来自缺 B 的旧快照，格式正确仍不具备动作前提。</p><p><strong>过度等待：</strong>只读解释若不依赖 B，可先回答已知部分；把所有通知都当硬依赖会拖慢低风险任务。</p><p><strong>事件到达误认：</strong>B 到网络缓冲但未持久记录，不能声称模型输入包含它；重放时尤其要区分。</p><p><strong>取消幻觉：</strong>取消模型或 RPC 只尝试停止后续工作，已提交的订单仍要用 operation ID 对账。</p><p><strong>无 owner fence：</strong>主机检查后远端状态可变；只有远端效果拥有者才能在提交边界执行当前条件与去重。</p>",
+        "en": "<p><strong>Early stream dispatch:</strong> complete JSON may come from an old snapshot missing B. Valid syntax does not meet action prerequisites.</p><p><strong>Excess waiting:</strong> a read-only explanation that does not depend on B can report a qualified partial answer. Treating every notification as a hard dependency slows low-risk work.</p><p><strong>Arrival mistaken for adoption:</strong> B in a network buffer but not durably recorded was not in model input. Replay especially needs that distinction.</p><p><strong>Cancellation illusion:</strong> canceling a model or RPC tries to stop later work; a committed order still needs reconciliation by operation ID.</p><p><strong>Missing owner fence:</strong> remote state may change after host preflight. The effect owner checks current conditions and deduplication at commit.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ul><li>一次模型输出只依据封存的观察快照；晚到工具结果不会倒流进已生成前缀。</li><li>必需依赖未终态时，早生成的 Tool Call 只能是 provisional，不可触发真实效果。</li><li>新拒绝使旧 epoch 提议失效；host fence 与 owner 条件在不同边界挡住竞态。</li><li>重放要保留工具结果记录序、输入快照和效果 operation ID，而不只看墙钟时间。</li></ul>",
+        "en": "<ul><li>A model output depends on a sealed observation snapshot; a late tool result does not flow backward into generated text.</li><li>When a required dependency is pending, an early tool call is provisional and cannot cause an effect.</li><li>A new denial invalidates the old epoch proposal; host fences and owner conditions address different races.</li><li>Replay preserves result-record order, input snapshot, and effect operation ID, not merely wall-clock time.</li></ul>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "资料与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://lamport.azurewebsites.net/pubs/time-clocks.pdf'>Lamport, Time, Clocks, and the Ordering of Events in a Distributed System</a>：论文给出分布式事件因果次序的基础；本文的 turn epoch 是编辑性运行时设计。</li><li><a href='https://docs.temporal.io/workflow-definition#determinism'>Temporal 官方 Workflow Determinism 文档</a>：记录历史与确定性重放的产品语义参照；不声称 Temporal 提供本文的模型输入 fence。</li><li><a href='https://grpc.io/docs/guides/cancellation/'>gRPC 官方 Cancellation 指南</a>：RPC 取消传播机制；取消不自动回滚业务效果。</li><li><a href='https://platform.openai.com/docs/guides/function-calling'>OpenAI 官方 Function Calling 指南</a>：流式函数调用与参数的产品示例；本文不声称该产品存在示例中的订单竞态。</li></ul><p>链接于 2026-12-20 核验可访问。库存 8、权限拒绝、epoch4/5、订单与 fake sink 都是教学情境；barrier、snapshot hash 与 fence 为编辑性工程设计，需按具体服务合同落地。</p>",
+        "en": "<ul><li><a href='https://lamport.azurewebsites.net/pubs/time-clocks.pdf'>Lamport, Time, Clocks, and the Ordering of Events in a Distributed System</a>: primary work on causal order of distributed events. Turn epochs here are an editorial runtime design.</li><li><a href='https://docs.temporal.io/workflow-definition#determinism'>Official Temporal Workflow Determinism documentation</a>: product reference for recorded histories and deterministic replay. It is not claimed to supply this model-input fence.</li><li><a href='https://grpc.io/docs/guides/cancellation/'>Official gRPC Cancellation guide</a>: RPC cancellation propagation; cancellation does not automatically undo business effects.</li><li><a href='https://platform.openai.com/docs/guides/function-calling'>Official OpenAI Function Calling guide</a>: product examples for streamed function calls and arguments. This issue claims no current product has the illustrative order race.</li></ul><p>Links were checked for accessibility on 2026-12-20. Stock eight, authority denial, epochs 4/5, order, and fake sink are teaching cases. Barriers, snapshot hashes, and fences are editorial engineering proposals that depend on the concrete service contract.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "本期完成与下一起点",
+        "en": "What is complete and what follows"
+      },
+      "html": {
+        "zh": "<p><strong>本期已讲完：</strong>把并行工具结果记录序与模型输入封存位置分开；必需 join 未满足时早生成仅可作 provisional；晚到拒绝使旧 epoch 失效；host fence 检查快照与依赖，owner 条件封住真实提交；事件史支持相同边界输出下的控制重放。</p><p><strong>尚未讲完：</strong>本专题的 turn 事件顺序与动作提交边界已闭合。真实模型流接口、事件日志事务、owner 条件 API 与取消行为需按实现核对；多 Agent 跨主机协作的全局顺序是更广的问题，不在这里假设一个总时钟。</p><p><strong>下一篇起点：</strong>回到 LLM/Agent 主线，讨论一轮工具调用结束后，模型输出中的“下一步理由”怎样被记录为可检验计划而不被当成已发生效果。本专题明天不续讲。</p>",
+        "en": "<p><strong>Completed today:</strong> separate parallel-tool result-record order from the model's sealed input event position; early generation before required joins is provisional; a late denial invalidates its old epoch; a host fence checks snapshot and dependencies while owner conditions guard real commit; event history supports control replay under recorded boundary outputs.</p><p><strong>Still open:</strong> this issue completes turn event ordering and action commit boundaries. A real model-stream interface, event-log transaction, owner conditional API, and cancellation behavior need implementation-specific checks. Global ordering across several cooperating agents is a broader problem; no universal clock is assumed here.</p><p><strong>Next starting point:</strong> return to the LLM/agent path after a tool call completes. Ask how a model's stated “reason for the next step” becomes a checkable plan without being mistaken for an effect that already happened. This series does not continue tomorrow.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "complete",
+    "established": {
+      "zh": [
+        "工具结果到达、持久记录、进入模型输入和效果提交是不同事件边界",
+        "模型提议绑定封存观察快照与 turn epoch；必需 join 未满足时早生成只可 provisional",
+        "晚到拒绝使旧 epoch 失效，host fence 阻止旧候选分发，owner 条件封住远端提交竞态",
+        "重放要保留结果采纳顺序、输入快照、epoch 和 operation ID，不把取消等同业务回滚"
+      ],
+      "en": [
+        "Tool arrival, durable recording, model-input adoption, and effect commit are distinct event boundaries",
+        "A proposal binds a sealed observation snapshot and turn epoch; early generation before required joins is provisional",
+        "Late denial invalidates the old epoch, a host fence blocks stale dispatch, and owner conditions guard the remote commit race",
+        "Replay preserves result-adoption order, input snapshot, epoch, and operation ID; cancellation is not business rollback"
+      ]
+    },
+    "next": {
+      "zh": "本专题已完成；下一篇讨论模型对下一步的理由如何成为可检验计划，而非被当作已发生效果。",
+      "en": "This series is complete; the next topic asks how a model’s reason for the next step becomes a checkable plan rather than an already completed effect."
+    }
+  }
+}

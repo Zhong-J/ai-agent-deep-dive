@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-19",
-  "latestIssueDate": "2026-12-19",
+  "generatedAt": "2026-12-20",
+  "latestIssueDate": "2026-12-20",
   "completedTopics": [
+    "agent-turn-observation-barrier-streamed-action-fencing",
     "llm-speculative-decoding-tool-call-commit-boundary",
     "agent-derived-memory-invalidation-readtime-validation",
     "llm-kv-cache-stale-tool-observation-supersession",
@@ -46,6 +47,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "agent-turn-event-ordering-internals",
     "speculative-decoding-agent-boundary-internals",
     "derived-memory-invalidation-internals",
     "llm-context-state-supersession-internals",
@@ -90,6 +92,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-20",
+      "topicId": "agent-turn-observation-barrier-streamed-action-fencing",
+      "seriesId": "agent-turn-event-ordering-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-19",
       "topicId": "llm-speculative-decoding-tool-call-commit-boundary",
