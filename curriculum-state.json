@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-20",
-  "latestIssueDate": "2026-12-20",
+  "generatedAt": "2026-12-21",
+  "latestIssueDate": "2026-12-21",
   "completedTopics": [
+    "model-rationale-to-checkable-agent-plan-effect-status",
     "agent-turn-observation-barrier-streamed-action-fencing",
     "llm-speculative-decoding-tool-call-commit-boundary",
     "agent-derived-memory-invalidation-readtime-validation",
@@ -47,6 +48,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "rationale-to-plan-internals",
     "agent-turn-event-ordering-internals",
     "speculative-decoding-agent-boundary-internals",
     "derived-memory-invalidation-internals",
@@ -92,6 +94,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-21",
+      "topicId": "model-rationale-to-checkable-agent-plan-effect-status",
+      "seriesId": "rationale-to-plan-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-20",
       "topicId": "agent-turn-observation-barrier-streamed-action-fencing",
