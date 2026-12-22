@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-21",
-  "latestIssueDate": "2026-12-21",
+  "generatedAt": "2026-12-22",
+  "latestIssueDate": "2026-12-22",
   "completedTopics": [
+    "llm-tool-feedback-conditional-inference-no-weight-update",
     "model-rationale-to-checkable-agent-plan-effect-status",
     "agent-turn-observation-barrier-streamed-action-fencing",
     "llm-speculative-decoding-tool-call-commit-boundary",
@@ -48,6 +49,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "tool-feedback-conditioning-internals",
     "rationale-to-plan-internals",
     "agent-turn-event-ordering-internals",
     "speculative-decoding-agent-boundary-internals",
@@ -94,6 +96,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-22",
+      "topicId": "llm-tool-feedback-conditional-inference-no-weight-update",
+      "seriesId": "tool-feedback-conditioning-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-21",
       "topicId": "model-rationale-to-checkable-agent-plan-effect-status",
