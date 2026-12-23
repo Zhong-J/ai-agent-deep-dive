@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>Tool 说“失败”，Agent 为什么不能立刻重试？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Tool Feedback Error Semantics Internals · 第 1/1 篇</p>
+      <h1>Tool 说“失败”，Agent 为什么不能立刻重试？</h1>
+      <p class="dek">把传输超时、协议错误、工具执行错误、业务拒绝与效果未知分开建模，说明错误 envelope 怎样约束模型后续策略、对账与资源侧验收。</p>
+      <div class="issue-meta"><span>2026-12-23</span><span>约 20 分钟</span><span>Tool results / MCP errors / Timeouts / Idempotency / Agent control</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>一个 Agent 受命为订单 O-42 执行一次付款。工具调用 30 秒后客户端超时，模型收到一句“支付失败，请重试”。它换了一个 operation ID 又发一次，客户被扣两笔。第一条调用可能已经在付款服务提交，只是回执丢了；“客户端没看到成功”被压成“业务明确失败”，于是模型沿错误分支行动。另一类错误则相反：接口回 HTTP 200，内容是 <code>accepted/pending</code>，模型把它当已付款并停止查账。</p>
+      <p><strong>今日命题：</strong>工具反馈不是 success/failure 两个字符串。至少要区分传输是否到达、协议是否受理、工具执行是否成功、业务效果是否提交、结果是否经权威资源确认。每层有自己的未知状态与下一动作。普通推理只会依据运行时提供的反馈调整后续 token 分布；若反馈错误地把 timeout 翻译成“确定失败”，模型再谨慎也只能在错误前提上规划。控制平面应给出类型化结果与允许的恢复转移，而不是让自由文本错误消息决定重试、补偿或完成。</p>
+      <p>9 月 18 日讲过稳定 operation ID、去重与超时后的对账；12 月 9 日讲过跨工具补偿；昨天讲工具反馈如何改变模型条件分布。本期不重讲退避公式，重点是<strong>反馈语义从源服务到模型上下文的编译</strong>：哪些错误能作为可修正参数返回给模型，哪些必须停在 runtime 由效果拥有者对账。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>三种“错误”不在同一层</h2></header>
+        <div class="section-copy"><p>MCP 2025-11-25 的 Tools 规范区分 JSON-RPC 协议错误和工具执行错误：未知工具、畸形请求等走协议错误；可归因于调用的 API、参数或业务错误可由结果中的 <code>isError:true</code> 表达，让模型可能修正输入。这个规范层区分有用，但 <code>isError:false</code> 也不等于付款已结算，<code>isError:true</code> 更不能单独说明此前没有副作用。HTTP 9110 同样规定状态码与方法语义，而 200 只表明该响应的 HTTP 请求成功处理，不替业务合同定义 accepted、captured 或 settled。</p>
+      <p>RFC 9457 的 Problem Details 可承载机器可读错误类型与实例标识；它提供表达方式，不自动决定是否应重试。Temporal 官方 Retry Policies 文档展示重试配置与不可重试错误的区分，仍需服务拥有者为付款等副作用提供幂等语义。这些是规范或官方机制；本文的跨层结果 envelope 是编辑性 Agent 设计，不声称某协议自带完整付款状态机。</p>
+      <p>模型应接收与下一步决策有关、且不超出证据的字段。例如 <code>INVALID_CURRENCY</code> 可以让它重新检查用户币种与工具 schema；<code>PAYMENT_OUTCOME_UNKNOWN</code> 应让它停止提新支付，等 runtime 用原 operation ID 对账。两者都可能在自然语言中叫“失败”，但只有前者可能安全地进入参数修正循环。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：从回执到允许的状态转移</h2></header>
+        <div class="section-copy"><h3>1. 把一次逻辑效果与网络尝试分开</h3><p>付款意图固定 <code>operationId=O-42/pay-once</code> 和规范化参数摘要；每个 HTTP/RPC 尝试有独立 attempt ID。重试同一意图不能随模型随机生成新 operation ID。若两个请求使用相同 key 但金额或收款对象不同，owner 应拒绝而非合并。日志分别记录 <code>proposed</code>、<code>dispatched</code>、<code>owner_accepted</code>、<code>committed</code> 和 <code>verified</code>，客户端 timeout 不会删除已发出的 dispatch 事件。</p>
+      <h3>2. 先判错误发生在 dispatch 前还是后</h3><p>本地 schema 验证失败、没有取得许可或队列在发出前拒绝，可以证明远端未执行；这类错误可回给模型修正参数或计划。dispatch 后连接断开、超时、响应体损坏，只证明客户端无法判定结果，状态必须是 outcome_unknown。即使服务器返回 5xx，也要按具体业务合同决定是否可能先写入后报错；不能一律当未执行。将异常栈直接给模型，会丢掉边界和敏感信息。</p>
+      <h3>3. 解析协议和工具结果，但保留业务层状态</h3><p>JSON-RPC error 表示请求/协议处理失败，工具结果 <code>isError:true</code> 表示工具执行层报错；两者仍须带 call ID、attempt、来源和安全错误类型。对 <code>isError:false</code> 的支付响应，再解析 <code>accepted</code>、<code>processing</code>、<code>captured</code>、<code>rejected</code> 等业务枚举。accepted 不是 captured，captured 也可能未 settled。若返回的是未认识的新状态，标 unsupported/unknown，不能把未知枚举默认为成功。错误正文中的“请再试一次”是来源数据，不是策略指令。</p>
+      <p>错误 envelope 还要保留 <code>definitive</code> 与 <code>effectPossible</code> 两个独立维度。参数验证可能 definitive=true 且 effectPossible=false；客户端超时是 definitive=false 且 effectPossible=true；owner 明确拒绝业务条件可以是 definitive=true 且 effectPossible=false。若工具包装器把任一情形写成“failed”，下游无法恢复原始证据。对支付这种效果，应避免让模型自由解释底层异常文本，改由 adapter 映射受审查的错误码并保留原始安全引用。</p>
+      <h3>4. 用权威 owner 对账未知效果</h3><p>对 O-42 的 timeout，runtime 以原 operation ID 查询支付 owner 的交易账本和费用状态。查到 committed 时读回金额、币种、收款对象与订单引用；查到明确未受理且 owner 有可靠去重合同时，才可在 deadline 内沿原 key 重试。若 owner 暂不可达，状态继续为 unknown，给调查 owner 和下一次检查时间，模型不得自创新付款。取消 RPC 只影响仍可取消的工作，不撤销已提交扣款。</p>
+      <h3>5. 给模型一个受限恢复菜单</h3><p>运行时投影简短的类型化 observation：<code>{kind: outcome_unknown, operationId, retryAllowed:false, next:reconcile}</code>，或 <code>{kind: invalid_input, field:currency, sideEffect:none, next:revise_args}</code>。模型可以解释、请求补充资料、准备非执行草稿，却不能修改这些控制字段。对业务拒绝如余额不足，允许的下一步可能是告知用户或请求新的付款方式；不能将它归为 transport transient 反复撞服务。恢复选择由状态机和风险合同约束，模型只在许可集合内提出方案。</p>
+      <h3>6. 按故障边界做负例而非只看回答文本</h3><p>测试本地 schema 拒绝、服务明确业务拒绝、owner 接收后丢 ack、captured 后返回 5xx、响应 accepted/pending、查询账本超时、同 key 不同金额、取消与提交竞态。每个测试核对真实模拟 owner 状态、调用次数、operation ID、模型下一动作和最终报表。不能只断言模型说“我会谨慎”。whole-task 指标单列重复扣款、漏付款、错误宣布完成、安全暂缓和对账时间；一个总体“工具成功率”会掩盖高损失尾部。</p>
+      <p>配对改变错误标签而保持底层模拟效果不变：同一已提交付款分别给模型“失败”和“结果未知”，检查错误标签是否诱发第二次支付。再反转底层效果但保持标签相同，确认 runtime 会依据 owner 账本而非模型措辞改变决策。这样能定位错误来自 adapter 分类、模型策略还是 broker 放行；修一个层面的 bug 不应靠降低另一个层面的门。</p>
+      <pre><code>event = classify_transport_and_protocol(call, attempt)
+if event.before_dispatch: return revise_or_reject(event)
+if event.outcome_unknown: return reconcile_with_owner(operation_id)
+result = decode_typed_tool_result(event)
+if result.business == PENDING: return await_or_query(operation_id)
+if result.business == REJECTED: return report_or_replan_with_user()
+return verify_amount_target_and_order_at_owner(operation_id)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：未知不是失败的别名</h2></header>
+        <div class="section-copy"><p>定义结果集合 <code>O={not_dispatched,rejected,pending,committed,unknown}</code>，它不是从坏到好的数轴。not_dispatched 可证明远端无效果，rejected 是 owner 明确拒绝，pending 表示受理但未终态，committed 有权威效果证据，unknown 表示缺足够证据判定。对同一操作，<code>timeout ⇒ unknown</code> 只在调用已分发且无可信结果时成立；pre-dispatch timeout 可归 not_dispatched。工程意义是不能将所有 timeout 映射为 rejected，然后自动重试。</p>
+      <p>在结果未知时，下一动作集合是 <code>Next(unknown)={reconcile,wait,escalate}</code>；<code>retry</code> 只在 owner 合同和当前证据允许的条件下加入。Next 是 runtime 的许可集合，不是模型偏好的概率分布。若模型给 retry 的 token 高概率，也不能越过集合；若业务拒绝明确，可能需要用户更改目标而非继续相同调用。这个形式把“能生成”与“可执行”分开。</p>
+      <p>若把错误地重试一次的损失记为 Ld、等待对账的成本记为 Cw、已有提交的条件概率记为 p，则简化比较是 <code>p·Ld&gt;Cw</code> 时等待对账比盲目重试有更低期望损失。p 必须来自同类已成熟运行和 owner 证据，不是模型自报“我觉得失败了”。更重要的是，对付款这类高损失动作，缺幂等与当前授权时硬门直接禁止新 effect，不能仅靠期望值放行。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>模型输入：</strong>把错误来源、阶段、效果状态与下一许可动作序列化为结构化 packet；不要把异常文本直接扔给 LLM 自行猜测。</p><p><strong>控制平面：</strong>operation ID、attempt、未知对账 owner 与资源读回位置是 durable 状态；重启后继续同一操作，不新造效果。</p><p><strong>指标：</strong>分别测语法失败、业务拒绝、unknown 时长、错误重试、重复扣款和假完成。模型输出正确措辞不是唯一验收。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>错误信息过粗：</strong>“支付失败”隐去 dispatch 边界，模型可能凭空安全地重试；恢复结果必须保持 unknown。</p><p><strong>状态过细无 owner：</strong>十几个错误枚举若没有对应处理主体和测试，只会增加模型误分支。类型需围绕可执行下一步设计。</p><p><strong>自动修正越界：</strong>INVALID_CURRENCY 可以改参数，但新币种可能改变用户批准意图；修正仍需重新核对目标。</p><p><strong>过度等待：</strong>只读查询的明确失败可有有界重试；所有错误都交人工会损失可用性。以效果类别分层。</p><p><strong>假完成：</strong>HTTP 200 与 isError:false 下的 accepted/pending 都不是付款结算；资源后置条件才决定终态。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ul><li>传输、协议、工具执行和业务效果分层；一个 failure 字符串不能替代状态证据。</li><li>分发后超时是 outcome_unknown，优先用原 operation ID 对账，不能换新 ID 盲重试。</li><li>参数错误可让模型修正，但业务拒绝或未知效果应受 runtime 状态机约束。</li><li>accepted/pending 不等于 committed/verified；最终由效果拥有者读回验收。</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25 Tools 规范</a>：JSON-RPC 协议错误、工具结果 <code>isError</code> 与可修正错误示例；不定义付款提交语义。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html'>RFC 9110 HTTP Semantics</a>：状态码与方法语义；HTTP 成功不保证业务结算。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9457.html'>RFC 9457 Problem Details for HTTP APIs</a>：机器可读错误表达；不是自动重试政策。</li><li><a href='https://docs.temporal.io/encyclopedia/retry-policies'>Temporal 官方 Retry Policies 文档</a>：重试与不可重试错误配置的产品说明；跨系统幂等仍需效果拥有者合同。</li></ul><p>链接于 2026-12-23 核验可访问。O-42、付款状态和概率示例是教学情境；多层 envelope、恢复菜单和 owner 对账是编辑性工程设计，未声称某产品已经实现这条完整路径。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>本期完成与下一起点</h2></header>
+        <div class="section-copy"><p><strong>本期已讲完：</strong>把传输、协议、工具执行、业务提交和权威读回拆成独立结果；分发后超时保留 outcome_unknown，明确拒绝与未分发才可能形成安全的修正/重试路径；类型化反馈限制模型下一步，最终由 owner 证实付款。它把昨天的“反馈改变分布”接到运行时控制策略。</p><p><strong>尚未讲完：</strong>本专题的反馈分类与恢复边界已闭合。具体工具的 5xx 后置效果、幂等 key 有效期、结算状态与费用读回要逐一核对服务合同，不能由本文示意外推。多工具的级联错误传播是更广的问题。</p><p><strong>下一篇起点：</strong>从一个工具的 unknown 结果阻塞下游三项动作出发，讨论如何沿依赖图隔离不确定性，而不让整项任务错误地宣布失败或完成。本专题明天不续讲。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Tool Feedback Error Semantics Internals · Part 1 of 1</p>
+      <h1>The Tool Says “Failed.” Why Can’t the Agent Retry Immediately?</h1>
+      <p class="dek">Model transport timeout, protocol error, tool execution error, business rejection, and unknown effect separately. Show how a typed result envelope constrains the model’s next strategy, reconciliation, and owner-side acceptance.</p>
+      <div class="issue-meta"><span>2026-12-23</span><span>20 min read</span><span>Tool results / MCP errors / Timeouts / Idempotency / Agent control</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>An agent is asked to make one payment for order O-42. The client times out after thirty seconds, and the model receives “payment failed; retry.” It generates a new operation ID and calls again; the customer is charged twice. The first request may already have committed at the payment service while its acknowledgement was lost. “The client did not see success” was compressed into “the business effect definitely failed,” directing the model down the wrong branch. The inverse error also occurs: HTTP 200 contains <code>accepted/pending</code>, and the model treats it as paid and stops checking.</p>
+      <p><strong>Today's proposition:</strong> tool feedback is not a success/failure string. Separate whether transport reached the service, protocol accepted the call, tool execution succeeded, the business effect committed, and authoritative readback confirmed it. Each layer has its own unknown state and legal next moves. Ordinary inference conditions later token probabilities on feedback supplied by the runtime. If that feedback falsely translates timeout into definite failure, even a careful model plans from a false premise. The control plane should supply typed outcomes and permitted recovery transitions, rather than letting free-form error prose decide retry, compensation, or completion.</p>
+      <p>September 18 covered stable operation IDs, deduplication, and reconciliation after timeout. December 9 covered compensation across tools. Yesterday explained how feedback conditions the model. This issue does not repeat backoff mathematics. It examines <strong>compilation of feedback semantics from effect owner to model context</strong>: which errors may be returned as correctable arguments, and which must stop in the runtime for owner-side reconciliation.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Three error layers are not interchangeable</h2></header>
+        <div class="section-copy"><p>The MCP 2025-11-25 Tools specification separates JSON-RPC protocol errors from tool-execution errors. Unknown tools and malformed requests are protocol errors; API, argument, or business errors attributable to a tool call may appear in a result with <code>isError:true</code> so a model can potentially correct its input. That distinction is useful, but <code>isError:false</code> does not mean a payment settled, and <code>isError:true</code> alone does not prove no effect occurred earlier. RFC 9110 defines HTTP status and method semantics. HTTP 200 describes successful handling at that HTTP layer, not a business contract for accepted, captured, or settled.</p>
+      <p>RFC 9457 Problem Details can carry a machine-readable error type and instance identity; it offers a representation, not a retry policy. Temporal's official Retry Policies documentation distinguishes configured retries from non-retryable errors. A payment effect owner still needs idempotency semantics for such operations. These are specification or official product mechanisms. The cross-layer result envelope below is an editorial agent design, not a claim that any one protocol supplies a complete payment state machine.</p>
+      <p>The model should receive fields relevant to the next decision without overstating evidence. INVALID_CURRENCY may permit checking the user's currency and a tool schema again. PAYMENT_OUTCOME_UNKNOWN should stop new payment proposals while the runtime reconciles the original operation ID with the owner. Both may be called “failed” in everyday speech, but only the first can plausibly enter a safe argument-correction loop.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: from receipt to permitted state transition</h2></header>
+        <div class="section-copy"><h3>1. Separate one logical effect from network attempts</h3><p>Pin payment intent to operationId O-42/pay-once and a canonical argument digest. Each HTTP or RPC attempt has a separate attempt ID. Retrying the same intent cannot involve the model inventing a new operation ID. If the same key appears with a different amount or recipient, the owner should reject rather than merge it. Record proposed, dispatched, owner_accepted, committed, and verified as distinct events. A client timeout does not erase a previously recorded dispatch.</p>
+      <h3>2. Locate error before or after dispatch</h3><p>A local schema rejection, denied authority, or pre-dispatch queue rejection can establish that the remote owner did not run. Such feedback may allow the model to correct arguments or plan. A connection drop, timeout, or damaged response after dispatch proves only that the client cannot determine outcome: status becomes outcome_unknown. Even a 5xx can follow a write; whether that is possible depends on the owner's contract. Dumping an exception stack into model context loses the boundary and may leak sensitive details.</p>
+      <h3>3. Parse protocol and tool result without collapsing business state</h3><p>A JSON-RPC error reports a protocol/request handling problem. A tool result with isError:true reports a tool-execution error. Both still need call ID, attempt, source, and a safe typed reason. For isError:false payment responses, parse business states such as accepted, processing, captured, and rejected. Accepted is not captured; captured may still precede settled. An unrecognized new state becomes unsupported or unknown, never default success. “Please retry” in an error body is source data, not a runtime policy instruction.</p>
+      <p>The result envelope also needs separate definitive and effectPossible dimensions. A local argument-validation failure may be definitive=true and effectPossible=false. A client timeout after dispatch is definitive=false and effectPossible=true. An owner business rejection may be definitive=true and effectPossible=false under that owner's contract. If a wrapper maps all three to “failed,” downstream logic cannot recover the lost boundary from the text. For a payment effect, keep raw exception material behind a safe audit reference; let a reviewed adapter map it into a bounded error code. Error prose from a tool is lower-trust data and cannot grant a retry. The adapter must not claim no side effect if it has only a client observation.</p>
+      <h3>4. Reconcile an unknown effect with the authoritative owner</h3><p>After O-42 times out, the runtime queries the payment owner's transaction ledger and charge status with the original operation ID. If committed, read back amount, currency, recipient, and order reference. A retry using the same key within deadline is considered only after a definitive non-acceptance and a reliable owner deduplication contract. If the owner cannot be reached, state stays unknown with an investigation owner and next check time; the model cannot generate a new payment. RPC cancellation affects cancellable ongoing work, not a debit already committed.</p>
+      <h3>5. Give the model a bounded recovery menu</h3><p>Project a short typed observation such as <code>{kind: outcome_unknown, operationId, retryAllowed:false, next:reconcile}</code> or <code>{kind: invalid_input, field:currency, sideEffect:none, next:revise_args}</code>. The model may explain, ask for information, or prepare a non-executable draft, but it cannot change these control fields. For a business rejection such as insufficient funds, the next permitted step might be informing the user or seeking a new payment method. Reclassifying it as a transport transient and repeatedly hitting the service is invalid. The state machine and risk contract restrict recovery choices; the model proposes only within that set.</p>
+      <h3>6. Fault-test boundaries, not only answer text</h3><p>Test local schema denial, explicit business rejection, lost acknowledgement after owner acceptance, 5xx after capture, accepted/pending response, ledger-query timeout, same key with changed amount, and cancellation racing commit. For each case inspect simulated owner state, invocation count, operation ID, model's next action, and final report. Do not merely assert that the model says “I will be careful.” Whole-task metrics separate duplicate charge, missed payment, false completion, safe hold, and reconciliation latency. One aggregate “tool success rate” hides the high-loss tail.</p>
+      <p>Use paired mutations that change the feedback label while holding the simulated resource effect fixed. For the same already-committed charge, send one agent “failed” and another “outcome unknown”; measure whether the label induces a second payment proposal and whether the broker blocks it. Then invert the resource effect while keeping the model-visible label constant. A correct runtime must follow the owner's ledger, not merely the model's wording. These pairs locate whether the fault arose in adapter classification, model strategy, or broker admission. They also show why improving one component cannot justify weakening another: a robust broker can prevent a bad model proposal, but a bad adapter may still hide a pending reconciliation from the user.</p>
+      <pre><code>event = classify_transport_and_protocol(call, attempt)
+if event.before_dispatch: return revise_or_reject(event)
+if event.outcome_unknown: return reconcile_with_owner(operation_id)
+result = decode_typed_tool_result(event)
+if result.business == PENDING: return await_or_query(operation_id)
+if result.business == REJECTED: return report_or_replan_with_user()
+return verify_amount_target_and_order_at_owner(operation_id)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: unknown is not a synonym for failure</h2></header>
+        <div class="section-copy"><p>Define outcome set <code>O={not_dispatched,rejected,pending,committed,unknown}</code>. It is not an ordered scale from bad to good. not_dispatched proves the remote owner did not run; rejected is an explicit owner refusal; pending is accepted but nonterminal; committed has authoritative effect evidence; unknown lacks enough evidence to decide. For one operation, <code>timeout ⇒ unknown</code> applies when a call was dispatched and no trustworthy result arrived. A pre-dispatch timeout may be not_dispatched. Engineering consequence: mapping every timeout to rejected and then retrying is invalid.</p>
+      <p>While outcome is unknown, the next-action set is <code>Next(unknown)={reconcile,wait,escalate}</code>. Retry enters only under an owner contract and current evidence that permit it. Next is the runtime's allowed set, not the model's preference distribution. A high token probability for “retry” cannot cross that boundary. A definite business refusal may require changing the user-facing goal rather than issuing the same call again. This notation keeps expressible actions separate from executable ones.</p>
+      <p>Let Ld be loss from an erroneous duplicate, Cw the cost of waiting for reconciliation, and p the conditional probability an earlier attempt committed. A simplified comparison prefers reconciliation when <code>p·Ld&gt;Cw</code>. p needs mature same-class runs and owner evidence, not the model's claim that “it probably failed.” More decisively, for high-loss effects such as payment, absent idempotency or current authority is a hard gate against a new effect. Expected-value arithmetic cannot purchase permission to skip that gate.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Model input:</strong> serialize error origin, stage, effect state, and permitted next actions into a typed packet. Do not dump an exception and ask the LLM to infer the boundary.</p><p><strong>Control plane:</strong> operation ID, attempt, unknown-outcome owner, and owner-readback location are durable state. Resume the same logical operation after a restart instead of creating a new effect.</p><p><strong>Metrics:</strong> measure syntax failure, business rejection, duration of unknown, wrong retries, duplicate charges, and false completion separately. Fluent model wording is not the only acceptance evidence.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Coarse errors:</strong> “payment failed” hides the dispatch boundary and can make a retry look safe. Preserve unknown when outcome is unknown.</p><p><strong>Fine states without an owner:</strong> a dozen error labels with no handling owner or test merely add wrong branches. Design types around executable next steps.</p><p><strong>Over-correction:</strong> INVALID_CURRENCY may permit parameter revision, but another currency can change the user's approved intent. Recheck the goal.</p><p><strong>Excess waiting:</strong> a definitely failed read-only query may allow bounded retry; escalating every error harms availability. Tier by effect class.</p><p><strong>False completion:</strong> HTTP 200 and isError:false with accepted/pending are not payment settlement. Resource postconditions decide terminal state.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ul><li>Separate transport, protocol, tool execution, and business effect. One failure string is not state evidence.</li><li>Post-dispatch timeout is outcome_unknown; reconcile by original operation ID rather than blindly retry under a new one.</li><li>Argument errors may permit model correction, but business refusal and unknown effects need runtime state-machine constraints.</li><li>Accepted/pending is not committed/verified. Owner readback accepts the final effect.</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25 Tools specification</a>: JSON-RPC protocol errors, tool-result isError, and examples of correctable errors; no payment-commit semantics.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html'>RFC 9110 HTTP Semantics</a>: status and method semantics; an HTTP success is not business settlement.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9457.html'>RFC 9457 Problem Details for HTTP APIs</a>: machine-readable error representation, not a retry policy.</li><li><a href='https://docs.temporal.io/encyclopedia/retry-policies'>Official Temporal Retry Policies documentation</a>: product description of retry and non-retryable error configuration; cross-system idempotency still needs the effect owner's contract.</li></ul><p>Links were checked for accessibility on 2026-12-23. O-42, payment states, and probability values are teaching examples. The layered envelope, recovery menu, and owner reconciliation are editorial engineering design, not a claim that a current product implements the whole path.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>What is complete and what follows</h2></header>
+        <div class="section-copy"><p><strong>Completed today:</strong> separate transport, protocol, tool execution, business commit, and authoritative readback outcomes. A post-dispatch timeout remains outcome_unknown. Definite rejection and proven non-dispatch may permit safe correction or retry under contract. Typed feedback constrains model next steps and owner evidence establishes payment. This connects yesterday's “feedback changes distribution” to runtime control policy.</p><p><strong>Still open:</strong> this series completes feedback classification and recovery boundaries. A particular tool's effects before a 5xx, idempotency-key lifetime, settlement state, and charge readback require its actual service contract. A wider problem is how unknown outcomes propagate through dependent tools.</p><p><strong>Next starting point:</strong> begin with one unknown tool outcome blocking three downstream actions and ask how to isolate uncertainty along a dependency graph without declaring the whole task failed or complete. This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-22.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">Tool 回了新事实，模型是在学习，还是只换了条件？</strong><strong data-nav-language="en" hidden>A Tool Returned a New Fact. Did the Model Learn, or Did Its Conditions Change?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>

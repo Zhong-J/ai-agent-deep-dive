@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-22",
-  "latestIssueDate": "2026-12-22",
+  "generatedAt": "2026-12-23",
+  "latestIssueDate": "2026-12-23",
   "completedTopics": [
+    "agent-tool-feedback-error-taxonomy-control-policy",
     "llm-tool-feedback-conditional-inference-no-weight-update",
     "model-rationale-to-checkable-agent-plan-effect-status",
     "agent-turn-observation-barrier-streamed-action-fencing",
@@ -49,6 +50,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "tool-feedback-error-semantics-internals",
     "tool-feedback-conditioning-internals",
     "rationale-to-plan-internals",
     "agent-turn-event-ordering-internals",
@@ -96,6 +98,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-23",
+      "topicId": "agent-tool-feedback-error-taxonomy-control-policy",
+      "seriesId": "tool-feedback-error-semantics-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-22",
       "topicId": "llm-tool-feedback-conditional-inference-no-weight-update",
