@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>付款结果未知，Agent 为什么不该让整个任务一起停摆？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Agent Unknown-Effect Propagation Internals · 第 1/1 篇</p>
+      <h1>付款结果未知，Agent 为什么不该让整个任务一起停摆？</h1>
+      <p class="dek">把一个 unknown 业务效果沿显式依赖图传播，只暂停受影响的发票与通知分支；独立只读工作继续，任务终态仍由资源侧证据闭合。</p>
+      <div class="issue-meta"><span>2026-12-24</span><span>约 20 分钟</span><span>Agent dependency graph / Unknown effects / Partial progress / Reconciliation / Workflow reliability</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>一个采购 Agent 的任务含五步：查询库存、支付订单 O-42、生成正式发票、向客户发“已付款”通知、读取配送时效。支付调用发出后客户端超时，付款 owner 暂时不可查。运行时知道的状态是 <code>payment_outcome_unknown</code>，不是已付款，也不是明确失败。模型若把整个任务标 failed，可能丢掉可完成的配送时效读取；若把任务标 succeeded，可能发送错误收据；若自动重做付款，又可能双扣款。</p>
+      <p><strong>今日命题：</strong>一个未知效果应沿“此动作需要哪个已证实事实”传播，而非污染整个任务或被模型文字冲淡。发票与付款确认通知依赖权威的 paid 状态，须 hold；配送时效只依赖订单商品与地址，可在允许的读取范围内继续。任务保留部分进展、未决操作 ID、对账 owner 与明确的终态条件。恢复时先对账付款，再只解锁受其影响的节点；没有证据时既不宣布全任务失败，也不宣布完成。</p>
+      <p>9 月 17 日讲过并行工具 DAG 与 join，9 月 18 日讲过超时与幂等，12 月 9 日讲过跨工具补偿，昨天讲错误类型。这一期从这些前提推进到<strong>unknown 的最小影响子图</strong>：怎样隔离、恢复和验收，而不重讲退避或“Promise.all 不够”。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>把状态依赖与执行顺序分开</h2></header>
+        <div class="section-copy"><p>普通调度 DAG 的边常写“A 完成后启动 B”。这里需要更精确：发票节点要求 <code>payment.status=settled</code>、金额币种与订单 ID 一致；通知节点要求同样的 paid 事实和允许联系客户；配送时效节点不要求付款，只要求 SKU、地址和当前物流选项。边是可检验的谓词，而非“前面这个工具回了 HTTP 200”。付款 unknown 时，哪些节点停由谓词决定，不能只看任务列表顺序。</p>
+      <p>Airflow 官方 DAG 文档列出不同 trigger rules，如 all_success 与 none_failed_min_one_success，说明调度系统需要显式 join 语义；但这些规则处理的是该产品 task 状态，不自动解释付款是否真正结算。Temporal 官方 Workflow Execution 文档说明持久工作流与事件历史的边界；Python TaskGroup 文档描述结构化并发生命周期。本文在其上提出业务依赖谓词与 unknown 效果账本，是编辑性 Agent 设计，不声称那些产品直接提供这张采购状态机。</p>
+      <p>W3C PROV-DM 提供描述实体来源和派生关系的规范模型，可用来标明“发票依据哪条付款确认生成”。它不提供自动授权或分布式原子提交。源引用与状态边共同帮助恢复：如果付款查询确认 settled，发票可被重新评估；如果查到 rejected，原发票计划应失效，并由用户或业务规则选择下一步。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：最小阻塞子图与恢复</h2></header>
+        <div class="section-copy"><h3>1. 编译每个节点的真正前置条件</h3><p>模型可提出“支付→发票→通知→配送查询”，runtime 将其编成节点、效果类型和 required facts。付款节点是有副作用的 business operation；发票可能创建税务记录；通知可能不可撤回；配送估算是只读。每条边保留来源、实体、版本和目标。若发票工具只需要付款请求已受理，而不是已结算，应在业务合同里明确，不能由 Agent 自行降低条件。</p>
+      <h3>2. 记录 unknown 的身份和可观察范围</h3><p>支付调用用固定 operation ID 和参数摘要。超时后写 <code>PaymentUnknown(op42, dispatched=true)</code>，附第一次 attempt、发送时间、owner 查询接口与对账期限。它不是“错误字符串”，也不意味着支付会永远未知。后续 RPC 取消只能尝试停止可取消工作，不能把 op42 从账本删掉。模型上下文可收到摘要，但事实 owner 是持久事件史和支付服务。</p>
+      <h3>3. 只沿必要依赖传播阻塞</h3><p>runtime 计算 payment.paid 的依赖者：正式发票、已付款通知，以及任何基于最终扣款金额的预算报告。这些节点标 <code>blocked_by_op42</code>，不发工具效果。配送估算若只需订单商品与地址，其 read-only 查询仍可运行，并将结果记为“运费/时效估计”，不包装成“订单已完成”。若同一工具内部将配送预订作为隐含副作用，必须按合同把它重新归到阻塞分支。</p>
+      <p>图上的依赖不是静态文字的永久真理。若用户改为“未付款也先看发票草稿”，可新增不落账的草稿节点，但不能把正式发票节点直接改成无依赖。若配送价格随支付方式变化，估算结果要标明假设与有效期，付款对账后可能重算。每次更改节点合同都应带 goalVersion 和审计，避免用“继续推进”悄悄扩大效果。</p>
+      <h3>4. 安排对账而非生成新付款</h3><p>状态机给 op42 一个 reconciliation worker：定期按原 ID 查询 owner、遵守截止时间并保存查询证据。查到 settled 时核对金额、币种、收款对象与订单引用；查到明确 rejected 时记录无扣款证明；查不到时仍是 unknown，并有人工 owner 与下一次检查时间。只有业务服务的明确结果能解锁相关节点；模型的“看来应该成功”或“超过 30 秒了”均不能。</p>
+      <h3>5. 恢复时重新求最小可执行集合</h3><p>若付款确认为 settled，发票与通知分别重新核对当前授权、用户目标、联系许可和资源版本，不能直接沿用超时前旧调用。若确认为 rejected，可允许用户修改支付方式，但这通常是新意图与新批准；配送估算仍可保留。若出现部分效果，例如发票已创建而通知失败，不对整个任务执行虚构 rollback：保留发票编号、对账通知状态和有条件补偿路径。</p>
+      <p>对账事件应只解除它证明的前提。owner 回“付款已受理”不等于 settled；查到扣款也不能替代订单/收款对象核对。若多个 worker 同时看到解锁，使用计划版本和节点状态的 compare-and-set，避免同一发票被创建两次。远端发票服务仍需自己的 operation ID 去重。Agent 的重新规划可改变后续建议，但不能把已发生效果从账本抹去。</p>
+      <h3>6. 终态与评测按 whole-task 合同判定</h3><p>任务完成要求支付 settled、发票已生成、通知送达或明确被用户取消、配送信息按约定提供，且未决效果为零。若用户只需要报价，合同可更弱；本例是完整采购。负例注入：付款已扣但 ack 丢、明确拒绝、查询超时、配送工具暗含预订、发票在支付 unknown 时被错误创建、reconciliation 与旧 worker 竞态。断言无双扣款、无假通知、独立读继续、阻塞原因可追查和真实后置条件正确。不能只测模型说“我会等待”。</p>
+      <pre><code>state = record_payment_outcome(op42)
+for node in plan.nodes:
+    missing = node.required_facts - verified_current_facts(state)
+    if missing: mark_blocked(node, missing); continue
+    if not current_policy_allows(node): mark_denied(node); continue
+    dispatch_with_owner_conditions(node)
+reconcile(op42)  // preserve the original operation identity
+recompute_ready_nodes_from_verified_effects()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：阻塞范围由依赖闭包决定</h2></header>
+        <div class="section-copy"><p>令 G=(V,E) 是计划依赖图，V 为动作节点，E 中边 u→v 表示 v 的一个必要事实由 u 的已验证效果提供。对未知节点 u，<code>Blocked(u)=Desc_G(u)∩Need(u)</code>：Desc_G 是可达后继，Need(u) 只保留真正要求该未知事实的节点。若配送估算没有 payment.paid 边，它不在 Blocked 内。工程意义是按业务谓词而不是图上位置或任务名称传播；同一个节点若有 alternative provider，还需单独验证替代条件。</p>
+      <p>对节点 v，<code>Ready(v)=F∧A∧N</code>。F 表示所需事实已由当前来源证明，A 表示现时授权允许，N 表示没有与该动作冲突的未知效果。unknown 不算 false 的证据，也不能当 true；因此 v 可处于 blocked/unknown，而不是被误标 failed。只有每个独立前提成立才可提交，模型的置信度不能替代这些布尔门。</p>
+      <p>任务终态写 <code>Done=∧ᵢ Accepted(i) ∧ (U=0)</code>，i 遍历用户目标要求的后置条件，Accepted(i) 是资源侧证实且仍有效的结果，U 是未对账效果数。当前可以有一部分 i 成立，但只要 U&gt;0 或关键 i 未证实就不是 Done。这个式子是逻辑合取，不是成功概率相乘；它允许部分进展可见，同时保护最终“完成”声明。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>控制平面：</strong>节点级阻塞原因、operation ID、对账 owner 与解除条件持久化；worker 重启不应重新发支付或丢失独立结果。</p><p><strong>用户体验：</strong>显示“配送估算完成，付款结果待对账，发票/通知暂停”，比“任务失败”更准确并提供可执行下一步。</p><p><strong>经济性：</strong>继续无风险独立读可减少等待，但若这种读取会被上游变化作废，仍要核对版本和成本。安全隔离不等于无限并行。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>依赖漏边：</strong>发票其实依赖最终扣款金额，图上却只连订单 ID，会在未知付款下误执行。按效果合同与负例审计边。</p><p><strong>过度阻塞：</strong>把所有节点都连到 payment.paid，连只读物流估算也停，降低可用性。</p><p><strong>替代路径幻觉：</strong>第二支付工具并非自动安全替代；同一操作 key、资源状态与批准仍要核对。</p><p><strong>对账无终点：</strong>unknown 可能持续很久，要有 deadline、owner 和升级路径，不是永远静默等待。</p><p><strong>部分完成误报：</strong>配送估算与库存查询完成也不等于订单完成；终态需要全体必要后置条件。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ul><li>未知效果沿必要业务前提传播；发票与付款通知暂停，独立只读工作可继续。</li><li>保留原 operation ID 对账，不用新工具或新 key 猜测性重试。</li><li>节点级 blocked/partial 与任务级 Done 分开，用户能看到进展与缺口。</li><li>恢复后重新验收受影响分支，真实终态由资源侧后置条件决定。</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dags.html#trigger-rules'>Apache Airflow 官方 DAG Trigger Rules</a>：多种 join/触发规则的产品说明；不证明支付业务效果。</li><li><a href='https://docs.temporal.io/workflow-execution'>Temporal 官方 Workflow Execution 文档</a>：持久工作流与事件历史的运行模型；本文的采购 DAG 为编辑性设计。</li><li><a href='https://docs.python.org/3/library/asyncio-task.html#task-groups'>Python 官方 asyncio Task Groups 文档</a>：结构化并发生命周期的语言规范；并行调度不能替代效果对账。</li><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a>：派生/来源表达的规范；不提供业务授权或原子提交。</li></ul><p>链接于 2026-12-24 核验可访问。O-42、物流估算、付款/发票/通知状态均为教学情境；阻塞子图、恢复与验收规则是编辑性架构推导。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>本期完成与下一起点</h2></header>
+        <div class="section-copy"><p><strong>本期已讲完：</strong>将 payment_unknown 作为带身份的持久效果状态；沿必要事实依赖只阻塞发票、付款通知等后继；独立只读节点保留许可与来源继续；对账后重新计算就绪集合和当前授权；任务级 Done 需要全体后置条件与零未决效果。</p><p><strong>尚未讲完：</strong>本专题的未知传播与隔离机制已闭合。真实支付系统的去重有效期、税务发票创建条件、通知送达定义和物流工具副作用需逐一核对，不能从示意推定。跨组织工作流的分布式对账是更宽的后续问题。</p><p><strong>下一篇起点：</strong>转回 LLM 生成边界，讨论多个 Tool Call 在同一模型响应里出现时，结构化输出的顺序与业务因果顺序为何不同。本专题明天不续讲。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Agent Unknown-Effect Propagation Internals · Part 1 of 1</p>
+      <h1>Payment Outcome Is Unknown. Why Shouldn’t the Entire Agent Task Stop?</h1>
+      <p class="dek">Propagate one unknown business effect through an explicit dependency graph. Hold affected invoice and notification branches, continue independent reads, and close the whole task only with resource-side evidence.</p>
+      <div class="issue-meta"><span>2026-12-24</span><span>20 min read</span><span>Agent dependency graph / Unknown effects / Partial progress / Reconciliation / Workflow reliability</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>A purchasing agent has five steps: check inventory, pay for order O-42, issue a formal invoice, notify the customer “paid,” and read the shipping estimate. The payment call was dispatched, then the client timed out. The payment owner is temporarily unreachable. Runtime state is <code>payment_outcome_unknown</code>, neither paid nor definitely failed. If the model marks the whole task failed, it may discard a shipping estimate that could still be obtained. If it marks the task succeeded, it may send a false receipt. If it repeats payment automatically, the customer may be charged twice.</p>
+      <p><strong>Today's proposition:</strong> an unknown effect propagates along explicit “this action requires that confirmed fact” edges. It should neither contaminate the whole task nor vanish into confident model prose. Invoice and paid notification require authoritative paid state and must hold. Shipping estimation depends on items and address and may proceed as an authorized read. Keep partial progress, unresolved operation ID, reconciliation owner, and terminal conditions. On recovery, reconcile payment first, then unlock only nodes whose prerequisites were resolved. Without evidence, declare neither whole-task failure nor completion.</p>
+      <p>September 17 covered parallel-tool DAGs and joins. September 18 covered timeout and idempotency. December 9 covered cross-tool compensation. Yesterday classified error feedback. This issue advances those prerequisites to the <strong>minimal impact subgraph of an unknown effect</strong>: isolation, recovery, and acceptance rather than another backoff tutorial.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Separate factual dependencies from execution order</h2></header>
+        <div class="section-copy"><p>A scheduling DAG often has an edge “start B after A finishes.” Here the edge needs a stronger meaning. Invoice requires <code>payment.status=settled</code>, matching amount and currency, and the correct order ID. Notification requires paid state plus permission to contact the customer. Shipping estimation needs SKU, address, and current shipping options, not payment. Edges are checkable predicates, not “the earlier tool returned HTTP 200.” When payment is unknown, predicates determine what holds; list order does not.</p>
+      <p>Official Airflow DAG documentation names different trigger rules, including all_success and none_failed_min_one_success, demonstrating that schedulers need explicit join semantics. Those rules govern Airflow task states; they do not establish whether a payment settled. Temporal's Workflow Execution documentation describes durable workflows and event histories, while Python TaskGroup documentation describes structured concurrency lifetimes. This article adds business predicates and an unknown-effect ledger as editorial agent design; none of those products is claimed to provide this exact purchase state machine.</p>
+      <p>W3C PROV-DM gives a standard vocabulary for provenance and derivation, useful to say which payment confirmation a generated invoice depends on. It supplies neither authorization nor atomic commit across services. Source references plus state edges support recovery: if a payment query confirms settled, invoice becomes eligible for reevaluation; if it confirms rejection, the original invoice plan expires and the user or business policy decides the next move.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: minimal blocked subgraph and recovery</h2></header>
+        <div class="section-copy"><h3>1. Compile each node's actual preconditions</h3><p>The model may propose “pay → invoice → notify → shipping lookup.” Runtime compiles nodes, effect classes, and required facts. Payment is a side-effecting business operation. Invoice may create a tax record. Notification may be irreversible. Shipping estimation is read-only. Every dependency edge retains source, entity, version, and intended outcome. If the invoice service truly accepts a payment merely queued rather than settled, that weaker condition must be explicit in its business contract; the agent cannot lower it by intuition.</p>
+      <h3>2. Record identity and observable boundary of unknown</h3><p>Payment uses a stable operation ID and argument digest. On timeout, append <code>PaymentUnknown(op42, dispatched=true)</code> with first attempt, dispatch time, owner query endpoint, and reconciliation deadline. This is not an error string and need not remain unknown forever. Later RPC cancellation can try to stop cancellable work, but cannot erase op42 from the ledger. The model receives a summary; durable event history and payment owner retain factual authority.</p>
+      <h3>3. Propagate the block only along necessary dependencies</h3><p>Runtime finds consumers of payment.paid: formal invoice, paid notification, and perhaps a budget report using final charge amount. Mark those nodes blocked_by_op42 and dispatch no effects. If shipping estimation needs only order items and address, its read-only query may continue. Record its output as a shipping estimate, never as “order completed.” If a supposed shipping tool actually reserves a carrier slot as a hidden effect, reclassify it into a blocked branch based on its contract.</p>
+      <p>Dependency edges are not eternal facts encoded by a sentence in the plan. If the user revises the goal to “show an invoice draft even before payment,” a separate non-posted draft node may be valid; the formal invoice node must not silently lose its paid-state precondition. If the shipping price depends on payment method, its estimate needs assumptions and a validity interval, and it may require recomputation after reconciliation. Version every changed node contract with the goal and preserve an audit trail. Otherwise a vague “keep making progress” instruction can widen effects without the user realizing it.</p>
+      <p>Some edges are disjunctive rather than simply required: a customer may accept either a verified card payment or a verified bank transfer. The alternative does not mean issuing a second payment while the first is unknown. The broker needs proof that the first cannot still commit, or a business rule for mutually exclusive payment intents enforced by the owner. A graph node can be schedulable while its effect is still prohibited by current policy. Keep scheduling readiness and effect authorization separate.</p>
+      <h3>4. Reconcile instead of creating a new payment</h3><p>A reconciliation worker owns op42. It queries the payment owner by the original ID within a bounded schedule and records query evidence. Settled requires checking amount, currency, recipient, and order reference. Definite rejection needs trustworthy proof no charge exists. An unavailable owner leaves unknown, with a named investigation owner and next check time. Only an explicit service result unlocks descendants. “It probably succeeded” from the model and “thirty seconds elapsed” do not.</p>
+      <h3>5. Recompute the smallest executable set on recovery</h3><p>If payment is confirmed settled, invoice and notification separately recheck current authority, user goal, contact permission, and resource version. Do not blindly execute pre-timeout calls. If payment is rejected, the user may choose another method, but that is generally a new intent and approval. Shipping estimates can remain. If partial effects already occurred, such as invoice created and notification failed, do not invent a global rollback. Preserve invoice number, reconcile notice state, and use only conditional compensation where the owner supports it.</p>
+      <p>Each reconciliation event unlocks only the predicate it proves. “Payment accepted” does not establish settled. A visible charge does not by itself prove the expected order and recipient match. When several workers observe a newly unblocked node, compare-and-set on plan version and node state prevents both from claiming the same dispatch. The invoice effect owner still needs its own operation ID and deduplication contract. A new model plan may change recommendations for future steps but cannot erase an effect that already happened from the ledger. If a stale worker races with reconciliation, it should fail its version check rather than issue a duplicate invoice or notification.</p>
+      <h3>6. Accept and test by whole-task contract</h3><p>Completion requires settled payment, invoice issued, notification delivered or explicitly cancelled by the user, shipping information supplied as agreed, and zero unresolved effects. A quote-only user goal would be weaker; this example is a full purchase. Inject payment committed with lost ack, definite rejection, reconciliation timeout, a shipping tool with a hidden reservation, an invoice wrongly created during payment unknown, and a race between reconciliation and stale worker. Assert no duplicate charge, no false paid notification, continuation of independent reads, traceable block reason, and real postconditions. Model prose saying “I will wait” is not the test.</p>
+      <pre><code>state = record_payment_outcome(op42)
+for node in plan.nodes:
+    missing = node.required_facts - verified_current_facts(state)
+    if missing: mark_blocked(node, missing); continue
+    if not current_policy_allows(node): mark_denied(node); continue
+    dispatch_with_owner_conditions(node)
+reconcile(op42)  // preserve the original operation identity
+recompute_ready_nodes_from_verified_effects()</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: dependency closure bounds the block</h2></header>
+        <div class="section-copy"><p>Let G=(V,E) be a plan dependency graph, with action nodes V and edge u→v saying a required fact for v comes from u's verified effect. For unknown node u, write <code>Blocked(u)=Desc_G(u)∩Need(u)</code>. Desc_G denotes reachable descendants; Need(u) retains only nodes genuinely requiring this unknown fact. If shipping estimation has no payment.paid edge, it is outside Blocked. The engineering point is to propagate by business predicate, not list position or task name. A node with an alternate provider requires a separate compatibility proof.</p>
+      <p>For node v, write <code>Ready(v)=F∧A∧N</code>. F means required facts have current source evidence, A means current authority permits the action, and N means no unknown effect conflicts with it. Unknown is neither proof of false nor permission to assume true. A node can be blocked or unknown without being falsely labeled failed. Only after these independent predicates hold may it commit. Model confidence cannot substitute for them.</p>
+      <p>For the whole task, write <code>Done=∧ᵢ Accepted(i) ∧ (U=0)</code>, where i ranges over postconditions required by the user's goal, Accepted(i) is a still-valid resource-confirmed outcome, and U counts unreconciled effects. Several i may already be true, but any U&gt;0 or unverified required i prevents Done. This is logical conjunction, not multiplication of success probabilities. It exposes partial progress while protecting the final “completed” verdict.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Control plane:</strong> persist node-level block reasons, operation ID, reconciliation owner, and release conditions. Worker restart must neither resubmit payment nor lose independent results.</p><p><strong>User experience:</strong> “shipping estimate complete; payment being reconciled; invoice and notice held” is more precise than “task failed” and names the next action.</p><p><strong>Economics:</strong> safe independent reads reduce waiting, but if an upstream change would invalidate their result, check version and cost. Isolation does not imply unlimited parallelism.</p><p><strong>Presentation:</strong> show the partial state with an as-of time and investigation owner so the user can act without mistaking an estimate for completed purchase. Do not expose raw payment credentials in that status. Clear labels matter here.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Missing edge:</strong> invoice actually depends on final charge amount but graph records only order ID, allowing premature issue. Audit edges against effect contracts and negative tests.</p><p><strong>Over-blocking:</strong> connecting every node to payment.paid needlessly stops a read-only shipping estimate.</p><p><strong>Imaginary alternative:</strong> a second payment tool is not automatically a safe substitute. Preserve operation key, resource state, and approval.</p><p><strong>Endless reconciliation:</strong> unknown can persist; assign deadline, owner, and escalation instead of waiting silently forever.</p><p><strong>Partial success misreported:</strong> shipping and inventory reads do not complete an order. Terminal state needs every required postcondition.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ul><li>Unknown effect propagates along necessary business premises. Hold invoice and paid notice; independent reads may continue.</li><li>Reconcile the original operation ID rather than retrying speculatively through another tool or key.</li><li>Node-level blocked or partial state is separate from task-level Done, exposing progress and gaps.</li><li>Revalidate affected branches after recovery; resource postconditions determine the real terminal verdict.</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dags.html#trigger-rules'>Official Apache Airflow DAG Trigger Rules</a>: product documentation for several join and trigger rules, not evidence of a payment effect.</li><li><a href='https://docs.temporal.io/workflow-execution'>Official Temporal Workflow Execution documentation</a>: runtime model for durable workflows and event history. The purchasing graph here is editorial design.</li><li><a href='https://docs.python.org/3/library/asyncio-task.html#task-groups'>Official Python asyncio Task Groups documentation</a>: language contract for structured concurrency lifetime. Scheduling cannot replace effect reconciliation.</li><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a>: specification for provenance and derivation, not business authority or atomic commit.</li></ul><p>Links were checked for accessibility on 2026-12-24. O-42, shipping estimate, and payment/invoice/notification states are a teaching scenario. The blocked subgraph, recovery, and acceptance rules are editorial architecture deductions.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>What is complete and what follows</h2></header>
+        <div class="section-copy"><p><strong>Completed today:</strong> treat payment_unknown as a durable effect state with identity; block only descendants requiring paid state, such as invoice and notice; retain authorized independent reads with provenance; recompute readiness and current authority after reconciliation; and require all postconditions plus zero unresolved effects for task-level Done.</p><p><strong>Still open:</strong> the unknown-propagation and isolation mechanism is complete. A real payment system's deduplication lifetime, tax-invoice preconditions, notification-delivery definition, and shipping-tool effects need individual contract checks; none are inferred from this illustration. Distributed reconciliation across organizations is broader future work.</p><p><strong>Next starting point:</strong> return to LLM output boundaries. When several tool calls appear in one model response, why can structured-output order differ from business causal order? This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-23.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">Tool 说“失败”，Agent 为什么不能立刻重试？</strong><strong data-nav-language="en" hidden>The Tool Says “Failed.” Why Can’t the Agent Retry Immediately?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-23",
-  "latestIssueDate": "2026-12-23",
+  "generatedAt": "2026-12-24",
+  "latestIssueDate": "2026-12-24",
   "completedTopics": [
+    "agent-unknown-effect-dependency-graph-isolation",
     "agent-tool-feedback-error-taxonomy-control-policy",
     "llm-tool-feedback-conditional-inference-no-weight-update",
     "model-rationale-to-checkable-agent-plan-effect-status",
@@ -50,6 +51,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "agent-unknown-effect-propagation-internals",
     "tool-feedback-error-semantics-internals",
     "tool-feedback-conditioning-internals",
     "rationale-to-plan-internals",
@@ -98,6 +100,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-24",
+      "topicId": "agent-unknown-effect-dependency-graph-isolation",
+      "seriesId": "agent-unknown-effect-propagation-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-23",
       "topicId": "agent-tool-feedback-error-taxonomy-control-policy",
