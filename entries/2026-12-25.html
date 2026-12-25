@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>模型一次列出三个 Tool Call，为什么第三个不能先排队执行？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Multi-Call Causal Order Internals · 第 1/1 篇</p>
+      <h1>模型一次列出三个 Tool Call，为什么第三个不能先排队执行？</h1>
+      <p class="dek">以“查授权、查收件范围、发送报告”为例，区分响应数组顺序、并行完成顺序、业务依赖图和下一轮模型输入；建立 call ID、join 与副作用提交门。</p>
+      <div class="issue-meta"><span>2026-12-25</span><span>约 20 分钟</span><span>Parallel tool calls / Causal ordering / Call identity / Agent runtime / Effect gating</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>用户要 Agent 把客户 A 的报告发给一组获准收件人。模型一轮输出三个结构化 Tool Call：① <code>get_current_approval(A)</code>，② <code>get_allowed_recipients(A)</code>，③ <code>send_report(A, recipients)</code>。这看起来像一份有先后顺序的计划。运行时若按数组顺序快速发出请求，第三个调用可能在前两项返回前已进入邮件服务；即使它排在列表最后，模型也没有看到新的批准 revision 或收件范围。若前两个结果晚到，其中一个说“权限已撤销”，邮件已无法撤回。</p>
+      <p><strong>今日命题：</strong>一个响应中的 Tool Call 列表是模型对同一输入快照提出的一组候选，不是天然的业务事务或 happens-before 关系。结构化输出的第 1、2、3 位只说明序列化顺序；工具开始和完成顺序由调度器、网络、owner 决定；业务因果顺序必须由必需事实、资源版本与效果前置条件显式建立。若发送需要查询结果，它不能在同一轮从尚未返回的结果获得事实，必须等 join、封存新输入、重新形成或验证发送意图后才分发。</p>
+      <p>9 月 17 日讲过并行调度 DAG，12 月 8–9 日讲过跨工具语义合同，12 月 20 日讲过晚到结果与流式生成的快照。今天专注<strong>一份多调用模型输出的解释边界</strong>：怎样从同一轮候选里分离可并行只读动作与条件副作用，怎样用 call ID 而不是数组位置关联乱序结果。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>数组、批处理与业务计划的三种顺序</h2></header>
+        <div class="section-copy"><p>OpenAI 官方 Function Calling 文档说明模型可在一轮选择零个、一个或多个函数调用，并提供控制工具选择与并行调用的接口示例。它描述产品输出，不保证用户业务依赖自动正确。MCP Tools 规范用 <code>tools/call</code> 的 name/arguments 调用工具；主机仍负责把模型所提的多个调用映射到具体连接和策略。最明确的协议对照是 JSON-RPC 2.0：其 Batch 段落允许服务器并发、任意顺序处理请求，响应也可任意顺序返回，客户端按 <code>id</code> 匹配。MCP 本篇不被说成“必须批量调用”；这里借 JSON-RPC 解释为什么不能用位置关联结果。</p>
+      <p>Airflow 官方 DAG 文档用 task dependencies 表示调度先后，可作为“计划边应显式声明”的工程参照；它不替本例定义客户授权。真正的业务边是 <code>send_report</code> 需要“客户 A、当前批准 revision、允许收件人集合和报告版本”的组合。前两个只读工具可同时查，但第三个写动作必须等待结果，并且在发送边界重新核对。即使模型参数里自带一组 recipients，这也只是旧输入中的候选，不是刚查询出的允许名单。</p>
+      <p>这也解释“多个工具调用”与“多步计划”不同：同一轮输出可以表达并发的信息请求；需要观察结果才能选参数或判断是否发送的动作属于后续决策。运行时可以保存模型的第三项为 provisional plan node，不能把它当作已授权或已执行命令。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：从多调用候选到受控 DAG</h2></header>
+        <div class="section-copy"><h3>1. 冻结模型实际见过的输入</h3><p>记录 turn ID、goalVersion、封存输入结果 ID、模型版本与输出消息 ID。三项工具调用来自同一个输入快照，因此都不可能包含本轮 A/B 工具将返回的内容。把输出数组下标留作展示位置，但每项分配稳定 logical call ID；transport attempt ID 再独立编号。没有这个身份，乱序结果可能被错误接到另一个调用，尤其两项都返回 <code>status</code> 或 <code>allowed</code> 字段时。</p>
+      <h3>2. 从动作合同编译必要事实与效果类型</h3><p>对每个节点声明 read-only、可补偿或不可逆等效果类别；列出实体、scope、当前资源版本与 required facts。<code>get_current_approval</code> 和 <code>get_allowed_recipients</code> 是针对同一客户 A 的独立读，可以并发；<code>send_report</code> 需要这两项结果、目标报告版本和联系许可。模型列在前面的“先查”措辞可作为提议，但是否真的独立、能否并行，由 runtime 的合同检查决定。若某只读工具背后会写审计记录，也要按其真实效果处理。</p>
+      <h3>3. 只调度就绪集合，不按数组顺序扫过</h3><p>初始 ready set 只含两项可执行读；发送节点挂在 join 后且标 provisional。运行时可以同时启动 A/B，受全局、租户和工具容量限制。A 先回批准有效，B 仍 pending 时不能发送；B 后回 denied 或名单不含某人时，发送候选失效，并记录原因。若 B 超时，状态是 recipient_scope_unknown，不能把候选收件人名单当默认允许。</p>
+      <h3>4. 按 call ID 归并乱序观察并开新 epoch</h3><p>每个结果带 call ID、owner、attempt、错误类别、源 revision 与观察时间。runtime 按 ID 归并，而非 response[0] 对 call[0]。A/B 都终态后封存新的 observation snapshot，明确哪个结果进入模型下一轮。模型可据此重新提出发送、改成内部草稿或暂缓；若第三项原提议在新的证据下仍要保留，也必须重新核对规范化效果与当前授权。不能简单将旧数组中的第三项继续入队，假装它已吸收新观察。</p>
+      <p>若某项读重试了两次，两个 attempt 可能先后返回不同版本。runtime 不能把后到的旧 attempt 覆盖已采纳的新结果；须按 call ID、源版本与接受状态处理。若工具返回的是 unknown，join 不能悄悄当 true；标明哪个依赖缺失，给模型一个可用的暂缓或重读分支。结果归并后才计算是否需要新的模型调用，而不是每个 callback 都立即触发一次计划改写。</p>
+      <h3>5. 在效果 owner 边界提交</h3><p>对 <code>send_report</code>，host 把客户、报告版本、收件名单与批准 revision 规范化，执行当前 Policy/用户意图门，并传入稳定 operation ID。邮件/授权 owner 在提交时核对实际收件范围与撤销状态，去重并返回 sent、queued、rejected 或 unknown。若服务不能提供原子检查，只能 hold 或走明确人工路径；两次只读成功不是永不变的发送许可。调用结果还须按 operation ID 读回，避免把 HTTP 200 当送达。</p>
+      <h3>6. 用排列与故障注入验收语义顺序</h3><p>固定同一个模型输出，把 A/B 返回顺序反转、延迟一个、重复一个、让 A 批准而 B 拒绝、让名单在查询后撤销、在发送后丢 ack。检查只有 A/B 已被正式采纳且满足当前前提时才有发送；输出数组排序变化不改变业务裁决；重复回执不生成双发；未知发送先对账。另测一轮给两个真正独立只读调用：它们不应被过度串行化。度量总时延与错误外发，而非只数模型生成的 Tool Call 数量。</p>
+      <p>还要测试模型一次返回两个互斥写候选，例如“发送正式报告”和“只发草稿预览”。两者都 schema-valid，也都可出现在数组中，但用户目标可能只授权其一。runtime 应以效果冲突组、批准摘要与资源锁判定，而不是用“第一个优先”或“都执行”。这与读取并行是不同维度：并行安全性要按实际副作用分类。</p>
+      <pre><code>proposal = parse_complete_model_output(turn_snapshot)
+calls = assign_stable_call_ids(proposal.calls)
+graph = compile_required_facts_and_effects(calls)
+ready = graph.nodes_with_verified_preconditions()
+dispatch_bounded(read_only_nodes(ready))
+results = join_by_call_id_and_source_revision()
+new_snapshot = seal_observations(results)
+candidate = redecide_or_revalidate_write(new_snapshot)
+return owner_conditional_commit(candidate)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：列表位置不是因果边</h2></header>
+        <div class="section-copy"><p>设模型输出调用列表 <code>L=[c₁,c₂,c₃]</code>，序列化关系 <code>c₁≺L c₂≺L c₃</code> 仅表示文本或数组位置。业务依赖图 G 的边 <code>cᵢ→cⱼ</code> 则要求 cⱼ 的某项必要事实必须来自 cᵢ 已验证的结果。对于本例，c₁、c₂ 都指向 c₃，但 c₁ 与 c₂ 之间无边。数组顺序不能证明这些边，也不能证明 c₃ 的输入快照包含 c₁/c₂ 的返回；后者要看下一轮封存的结果 ID。</p>
+      <p>对动作 a，令 <code>R(a)</code> 是必要结果 ID 集，<code>Sₑ</code> 是当前模型 epoch e 实际见到的结果集。至少要有 <code>R(a)⊆Sₑ</code>，并且每项满足版本、scope 与结果状态。若 c₃ 与 c₁/c₂ 同一轮生成，Sₑ 不含这两条尚未发生的结果，故不能因为 c₃ 在列表最后就使条件成立。若允许不重新调用模型而由 runtime 确认原提议，仍需显式 rebind 到新结果并核对效果不变。</p>
+      <p>真正的提交门可记 <code>Send=J∧V∧A∧O</code>：J 表示两条只读结果已按 call ID 正确 join，V 表示版本/实体/收件 scope 兼容，A 表示当前批准与政策允许，O 表示效果 owner 在发送边界接受条件。任一 unknown 都不能算 true。该逻辑门不是四个成功率相乘；它把模型输出、工具结果和真实效果的证据边界分开。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p><strong>吞吐：</strong>两个独立只读调用并行可省等待；对第三个写操作设置 join 不等于所有工具都串行。按 critical path 评估延迟。</p><p><strong>审计：</strong>记录输出数组位置、call ID、attempt、输入快照与结果采纳顺序，才能解释错误外发到底是模型提议、错位归并还是 broker 过早分发。</p><p><strong>安全：</strong>业务授权不能由数组下标、schema-valid JSON 或 HTTP 200 推出；效果 owner 最终检查撤销与收件范围。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>把位置当依赖：</strong>模型把 send 排第三不证明它已经读取前两项的返回；保留 provisional 直到 join。</p><p><strong>结果错配：</strong>按返回数组下标而非 call ID 关联，乱序时会把收件政策当授权；所有结果要携带身份。</p><p><strong>过度保守：</strong>把真正独立的读也串行会增加时延；按前置条件证明可并行。</p><p><strong>过度乐观：</strong>把“读成功”直接当“可发送”漏掉撤销竞态；owner 条件不可省。</p><p><strong>旧提议再利用：</strong>新结果改变客户、名单或金额时，不能让早期 Tool Call 静默改指；重新形成或重新批准。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ul><li>模型响应里的调用顺序只是输出位置，不是业务因果顺序或执行许可。</li><li>独立只读可并行；依赖结果的写动作须等 join、采纳新观察并重验。</li><li>乱序结果按稳定 call ID/attempt 归并，不能按返回数组下标猜。</li><li>真实发送仍由当前政策与效果 owner 在提交边界检查。</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://platform.openai.com/docs/guides/function-calling'>OpenAI 官方 Function Calling 指南</a>：当前产品文档描述零个/多个工具调用和相关控制；不证明业务依赖自动处理。</li><li><a href='https://www.jsonrpc.org/specification#batch'>JSON-RPC 2.0 Batch 规范</a>：允许批处理中请求并发、响应任意排序，并要求客户端按 id 关联；本文不声称 MCP 必须使用 batch。</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25 Tools 规范</a>：工具调用与结果的协议字段；host 的业务图是额外设计。</li><li><a href='https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dags.html#task-dependencies'>Apache Airflow 官方 Task Dependencies</a>：显式 DAG 依赖的产品机制参照，不定义本例隐私授权。</li></ul><p>链接于 2026-12-25 核验可访问。客户 A、授权 r7、收件人和报告发送是教学场景；call ID/join/owner 门为本文编辑性 Agent 架构建议，非供应商统一保证。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>本期完成与下一起点</h2></header>
+        <div class="section-copy"><p><strong>本期已讲完：</strong>同一模型响应中的多个 Tool Call 共享旧输入快照，数组顺序不生成业务依赖；只读调用可经合同证明并行，依赖新结果的写动作须等 join 和新 epoch；结果按 call ID 归并；发送在当前政策和 owner 条件下提交。</p><p><strong>尚未讲完：</strong>本专题的多调用顺序边界已闭合。具体模型是否输出 parallel calls、协议如何表示 streaming delta、收件权限 API 能否条件发送，需要按实际实现确认，不能由本文案例推定。多服务事务协调是更宽的问题。</p><p><strong>下一篇起点：</strong>转向 LLM 内核：多个候选 Tool Call 在模型输出层如何由 token 分布与结构化解码生成，为什么两个“都合法”的调用仍可能在目标层互斥。本专题明天不续讲。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Multi-Call Causal Order Internals · Part 1 of 1</p>
+      <h1>The Model Listed Three Tool Calls. Why Can’t the Third Be Queued Immediately?</h1>
+      <p class="dek">Use “check authority, check recipient scope, send report” to separate response-array order, parallel completion order, business dependency graph, and the next model input, then define call IDs, joins, and an effect commit gate.</p>
+      <div class="issue-meta"><span>2026-12-25</span><span>20 min read</span><span>Parallel tool calls / Causal ordering / Call identity / Agent runtime / Effect gating</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>The user asks an agent to send customer A's report to an approved audience. The model emits three structured tool calls in one response: (1) <code>get_current_approval(A)</code>, (2) <code>get_allowed_recipients(A)</code>, and (3) <code>send_report(A, recipients)</code>. It resembles a plan in sequence. If runtime dispatches the array quickly in that order, the third call may reach the mail owner before the first two return. Its position at the end of the list does not mean the model saw a fresh approval revision or recipient scope. When a late result says “authority revoked,” a sent email cannot be unsent.</p>
+      <p><strong>Today's proposition:</strong> a tool-call list in one model response is a set of proposals under one input snapshot, not a business transaction or natural happens-before relation. Positions one, two, and three establish serialization order. Tool start and completion order come from scheduler, network, and owners. Business causal order needs explicit required facts, resource versions, and effect preconditions. If sending depends on query results, it cannot acquire facts from those not-yet-returned results within the same turn. Wait for the join, seal a new input, then reform or revalidate the send intent before dispatch.</p>
+      <p>September 17 covered scheduling DAGs. December 8–9 covered semantic contracts across tools. December 20 covered late results and streamed generation snapshots. This issue focuses on <strong>interpreting one multi-call model response</strong>: separating parallelizable reads from a conditional side effect and correlating out-of-order results by call ID rather than array position.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Array, batch, and business-plan order</h2></header>
+        <div class="section-copy"><p>Official OpenAI Function Calling documentation says a model can choose zero, one, or multiple function calls in a turn and documents controls for tool choice and parallel calls. That describes a product output interface, not automatic correctness of business dependencies. MCP's Tools specification invokes by tools/call name and arguments; the host still maps model-proposed calls to connections and policy. JSON-RPC 2.0 supplies a particularly clear protocol contrast: its Batch section permits concurrent processing in arbitrary order, responses may arrive in any order, and clients match them using id. This article does not claim MCP requires batch invocation; JSON-RPC illustrates why array position is not response identity.</p>
+      <p>Official Airflow DAG documentation represents scheduler dependencies explicitly, an engineering reference for declaring plan edges. It does not define customer authorization for this case. The business edge is that send_report requires customer A, a current approval revision, an allowed recipient set, and report version together. The two read tools may run concurrently; the write waits for their results and rechecks at the sending boundary. Even if model arguments already contain recipients, that is a candidate from old input, not the newly queried allowed list.</p>
+      <p>Thus “multiple tool calls” and “multistep plan” are different objects. One output can request concurrent information. An action whose parameters or permission depend on the resulting observations is a later decision. Runtime may retain the model's third proposal as a provisional plan node, but it is not an authorized or executed command.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: from multi-call proposal to controlled DAG</h2></header>
+        <div class="section-copy"><h3>1. Freeze what the model actually saw</h3><p>Record turn ID, goalVersion, sealed input result IDs, model version, and output message ID. All three calls came from one input snapshot, so none can contain facts returned by A or B in this turn. Keep the output array index only as display position, while assigning each a stable logical call ID; transport attempt IDs are distinct. Without identity, out-of-order results may attach to the wrong call, especially when both return fields named status or allowed.</p>
+      <h3>2. Compile required facts and effect class from contracts</h3><p>For each node declare read-only, compensatable, or irreversible effect class, plus entity, scope, current resource version, and required facts. get_current_approval and get_allowed_recipients are independent reads for the same customer A and can run concurrently. send_report requires their results, the report version, and contact permission. The model's “check first” wording is a proposal; runtime contract checks whether reads truly are independent and parallelizable. If a nominal read tool writes an audit record, classify its actual effect rather than trusting the label.</p>
+      <h3>3. Schedule only the ready set, not array traversal</h3><p>Initially the ready set contains the two executable reads. The send node sits behind their join and remains provisional. Runtime may start A and B together under global, tenant, and tool capacity limits. A returning valid approval first does not permit sending while B is pending. When B later denies or excludes a recipient, the send proposal expires with a recorded reason. If B times out, recipient_scope_unknown remains; a candidate recipient list cannot become an allowed default.</p>
+      <h3>4. Join out-of-order observations by call ID and start a new epoch</h3><p>Each result carries call ID, owner, attempt, error class, source revision, and observation time. Runtime joins by ID, not response[0] to call[0]. Once A/B are terminal, seal a new observation snapshot, naming which results enter the model's next turn. The model can now propose sending again, producing an internal draft, or deferring. If the third original proposal remains under consideration, its canonical effect and current authority must be revalidated against the new evidence. Do not enqueue the old array's third entry as though it had absorbed observations it never saw.</p>
+      <p>A read may be retried twice; attempts can return different resource revisions in an order unrelated to their start time. A late older attempt must not replace a newer accepted result for the logical call. Track call ID, source-version comparison, and acceptance status before deciding which observation enters the next model packet. If a read outcome is unknown, the join cannot quietly evaluate to true. Name the missing dependency and expose defer or bounded reread as available next steps. A callback is not itself a request to regenerate the entire plan. Seal a coherent result set first, then decide whether a new model turn is needed. That discipline also keeps an unrelated progress notification from invalidating a valid candidate write.</p>
+      <h3>5. Commit at the effect-owner boundary</h3><p>For send_report, the host canonicalizes customer, report version, recipient list, and approval revision, passes current policy and user-intent gates, and sends a stable operation ID. Mail or authority owner checks actual recipient scope and revocation at commit, deduplicates, and returns sent, queued, rejected, or unknown. Without owner-side atomic checks, hold or use an explicit human path. Two successful reads are not a timeless send grant. Read back by operation ID; HTTP 200 alone is not delivery.</p>
+      <h3>6. Accept semantic order through permutations and fault injection</h3><p>Hold model output fixed while reversing A/B return order, delaying one, duplicating one, making A permit while B denies, revoking recipients after query, and losing acknowledgement after send. Assert that dispatch occurs only after A/B were formally adopted and current conditions hold; changing output-array order does not change business verdict; duplicated receipts do not send twice; unknown send is reconciled first. Also test two genuinely independent reads in one response: they should not be needlessly serialized. Measure task latency and wrong egress, not just the count of generated tool calls.</p>
+      <p>Another negative case puts two mutually exclusive write proposals in one response: “send the final report” and “send a draft preview.” Both may satisfy their JSON schemas and appear in a perfectly parsed array, but the user's approval may cover only one. Runtime needs an effect-conflict group, approval fingerprint, and resource guard rather than “first item wins” or “run both.” This is separate from parallel-read safety. A robust test asserts zero unintended sends when either proposal is unapproved, and verifies the selected effect through the mail owner rather than the model's wording. The test also records discarded proposals so an operator can explain why a plausible-looking second call never ran.</p>
+      <pre><code>proposal = parse_complete_model_output(turn_snapshot)
+calls = assign_stable_call_ids(proposal.calls)
+graph = compile_required_facts_and_effects(calls)
+ready = graph.nodes_with_verified_preconditions()
+dispatch_bounded(read_only_nodes(ready))
+results = join_by_call_id_and_source_revision()
+new_snapshot = seal_observations(results)
+candidate = redecide_or_revalidate_write(new_snapshot)
+return owner_conditional_commit(candidate)</code></pre></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: position is not a causal edge</h2></header>
+        <div class="section-copy"><p>Let the model emit call list <code>L=[c₁,c₂,c₃]</code>. Serialization relation <code>c₁≺L c₂≺L c₃</code> expresses only text or array position. An edge <code>cᵢ→cⱼ</code> in business graph G means a required fact for cⱼ must come from cᵢ's verified result. Here c₁ and c₂ point to c₃, but there is no edge between c₁ and c₂. Array order proves none of these edges. It also does not prove c₃'s input snapshot includes c₁/c₂ results; that needs the next turn's sealed result IDs.</p>
+      <p>For action a, let <code>R(a)</code> be required result IDs and <code>Sₑ</code> the results actually seen by model epoch e. A necessary condition is <code>R(a)⊆Sₑ</code>, with each result meeting version, scope, and outcome requirements. If c₃ was generated in the same turn as c₁/c₂, Sₑ excludes their not-yet-produced results. Putting c₃ last cannot make inclusion true. If runtime permits keeping an original proposal without invoking the model again, it still needs an explicit rebind to new results and a check that canonical effect is unchanged.</p>
+      <p>Write the real send gate <code>Send=J∧V∧A∧O</code>. J means both reads joined by call ID; V means resource version, entity, and recipient scope are compatible; A means current approval and policy permit sending; O means the effect owner accepts conditions at its send boundary. Unknown on any term is not true. This is a logical gate, not a multiplication of four success rates. It separates evidence for model output, tool results, and real effect.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p><strong>Throughput:</strong> two independent read calls can save wait time in parallel. A join before the third write does not require serializing every tool. Evaluate latency along the critical path.</p><p><strong>Audit:</strong> record output position, call ID, attempt, input snapshot, and result-adoption order. These locate whether wrong egress came from the model proposal, mismatched results, or premature broker dispatch.</p><p><strong>Safety:</strong> business permission cannot be inferred from array index, schema-valid JSON, or HTTP 200. The effect owner finally checks revocation and recipient scope.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Position mistaken for dependency:</strong> send listed third does not mean its model saw prior results. Keep it provisional until join.</p><p><strong>Result mismatch:</strong> joining by returned array index instead of call ID can treat recipient policy as approval when responses reorder. Carry identity.</p><p><strong>Over-conservatism:</strong> serializing genuinely independent reads raises latency. Prove concurrency from preconditions.</p><p><strong>Over-optimism:</strong> successful reads do not eliminate revocation races. Owner-side conditions remain necessary.</p><p><strong>Old proposal reuse:</strong> when new results change customer, audience, or amount, an early call cannot silently point to new effect. Replan or renew approval.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ul><li>Call order in model output is display order, not business causality or execution authority.</li><li>Independent reads may run in parallel; dependent writes wait for join, new observations, and revalidation.</li><li>Match out-of-order results by stable call and attempt IDs, not response-array position.</li><li>Current policy and the effect owner still gate the actual send.</li></ul></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://platform.openai.com/docs/guides/function-calling'>Official OpenAI Function Calling guide</a>: current product documentation on zero or multiple calls and related controls, not automatic business-dependency handling.</li><li><a href='https://www.jsonrpc.org/specification#batch'>JSON-RPC 2.0 Batch specification</a>: permits concurrent processing, arbitrary response order, and matching by id. This does not mean MCP requires batch use.</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25 Tools specification</a>: protocol fields for calls and results; the host's business graph is additional design.</li><li><a href='https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dags.html#task-dependencies'>Official Apache Airflow Task Dependencies</a>: product reference for explicit DAG edges, not a definition of privacy authority here.</li></ul><p>Links were checked for accessibility on 2026-12-25. Customer A, approval r7, recipient scope, and report send are a teaching case. Call IDs, joins, and owner gates are editorial agent-architecture proposals rather than a uniform provider guarantee.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>What is complete and what follows</h2></header>
+        <div class="section-copy"><p><strong>Completed today:</strong> multiple tool calls in one model response share an old input snapshot; array order creates no business dependency. Contract-proven independent reads can run in parallel. A write needing new results waits for join and a new decision epoch. Results join by call ID; current policy and owner conditions gate sending.</p><p><strong>Still open:</strong> this series completes the multi-call ordering boundary. Whether a model emits parallel calls, how a provider streams deltas, and whether a recipient-authorization API offers conditional send require implementation-specific verification. Transaction coordination across services is a broader problem.</p><p><strong>Next starting point:</strong> move to LLM internals: how token distributions and structured decoding generate several candidate tool calls, and why two calls can both be schema-valid yet mutually exclusive under the user's goal. This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-24.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">付款结果未知，Agent 为什么不该让整个任务一起停摆？</strong><strong data-nav-language="en" hidden>Payment Outcome Is Unknown. Why Shouldn’t the Entire Agent Task Stop?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>

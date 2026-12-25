@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-24",
-  "latestIssueDate": "2026-12-24",
+  "generatedAt": "2026-12-25",
+  "latestIssueDate": "2026-12-25",
   "completedTopics": [
+    "agent-multiple-tool-calls-output-order-causal-dependencies",
     "agent-unknown-effect-dependency-graph-isolation",
     "agent-tool-feedback-error-taxonomy-control-policy",
     "llm-tool-feedback-conditional-inference-no-weight-update",
@@ -51,6 +52,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "multi-call-causal-order-internals",
     "agent-unknown-effect-propagation-internals",
     "tool-feedback-error-semantics-internals",
     "tool-feedback-conditioning-internals",
@@ -100,6 +102,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-25",
+      "topicId": "agent-multiple-tool-calls-output-order-causal-dependencies",
+      "seriesId": "multi-call-causal-order-internals",
+      "part": 1,
+      "complete": true
+    },
     {
       "date": "2026-12-24",
       "topicId": "agent-unknown-effect-dependency-graph-isolation",
