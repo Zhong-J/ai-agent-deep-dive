@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-25",
-  "latestIssueDate": "2026-12-25",
+  "generatedAt": "2026-12-26",
+  "latestIssueDate": "2026-12-26",
   "completedTopics": [
     "agent-multiple-tool-calls-output-order-causal-dependencies",
     "agent-unknown-effect-dependency-graph-isolation",
@@ -102,6 +102,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-26",
+      "topicId": "llm-schema-valid-tool-candidates-goal-exclusivity",
+      "seriesId": "tool-candidate-selection-internals",
+      "part": 1,
+      "complete": false
+    },
     {
       "date": "2026-12-25",
       "topicId": "agent-multiple-tool-calls-output-order-causal-dependencies",
@@ -817,5 +824,26 @@
       "complete": false
     }
   ],
-  "pendingSeries": null
+  "pendingSeries": {
+    "id": "tool-candidate-selection-internals",
+    "nextPart": 2,
+    "established": {
+      "zh": [
+        "潜在 token 续写、显式工具提案、已提交副作用是三种不同对象",
+        "Schema 限制结构集合，用户目标和当前权限限制可执行集合",
+        "候选需要先整体检查互斥与目标适配，再提交任何写效果",
+        "模型输出概率不是经校准的行动成功率或任务效用"
+      ],
+      "en": [
+        "Latent token continuations, explicit tool proposals, and committed effects are distinct objects",
+        "A schema constrains structure; the user goal and current authority constrain executable effects",
+        "Explicit candidates need joint conflict and goal checks before any write commits",
+        "Model output likelihood is not calibrated action success probability or task utility"
+      ]
+    },
+    "next": {
+      "zh": "第 2/2 篇从 PR-42 更新/新建成对场景出发：候选生成预算、独立验证、同源自评误差，以及错误效果提交率与拒绝质量的评估。",
+      "en": "Part 2/2 starts with paired PR-42 update/create cases: proposal-generation budgets, independent verification, correlated self-review errors, and evaluation of wrong-effect commits and rejection quality."
+    }
+  }
 }

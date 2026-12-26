@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>两个 Tool Call 都合法，为什么 Agent 只能选一个？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">工具候选选择内核 · 第 1/2 篇</p>
+      <h1>两个 Tool Call 都合法，为什么 Agent 只能选一个？</h1>
+      <p class="dek">从 token 分布、结构化解码到目标约束，拆开“模型可能生成”“schema 允许”和“本轮应该执行”三个集合；用更新既有隐私评审的案例建立候选仲裁门。</p>
+      <div class="issue-meta"><span>2026-12-26</span><span>约 19 分钟</span><span>LLM internals / Tool calling / Constrained decoding / Agent policy</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>用户说：“把新的 UI 变更补进现有隐私评审 PR-42；先不要新建评审。”Agent 可用两个工具：<code>append_review(review_id, changes)</code> 与 <code>create_review(title, changes)</code>。两者的参数都能通过 JSON Schema；两者也都可能被模型预测为“做隐私评审”之后的合理动作。但本轮只有前者符合用户目标。若模型一次输出两个调用，把它们都执行，就会生成一份重复评审。<strong>语法合法、工具可用、目标允许，是三种不同的判断。</strong></p>
+<p>昨天我们讨论一个响应里多个调用的因果顺序：数组中的第三个调用并不会自动等前两个的结果。今天再往模型内部一步：为什么会出现看似合理却互斥的候选？模型在当前上下文上生成 token，工具名和参数也由这个条件分布产生。约束解码可以排除不符合输出语法的 token；它不能从“用户只要更新 PR-42”自动推导出“任何新建评审都是被禁止的”，除非目标约束也被准确表达、保存并在执行边界重验。</p>
+<p>“候选”有两种含义，必须先分清。模型的下一 token 分布中存在许多未输出的<strong>潜在续写</strong>；应用通过多次采样、显式规划或搜索才会得到多个<strong>显式候选</strong>。另外，某些 API 允许一个响应包含多个实际 tool call，那是同一次生成的多个输出项，不表示模型已替 runtime 完成业务仲裁。本文分析这三层，避免把隐藏的概率、可见的调用和可执行的效果混为一谈。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>连接昨天的多调用问题</h2></header>
+        <div class="section-copy"><p>昨天的 PR-42 类问题可以画成执行图：先读现有评审、校验权限，再写入变更。但图的节点从哪里来？通常是模型根据对话、工具描述和示例提出的。执行图解决“这些节点按什么依赖运行”；今天的问题发生在更早处：<strong>哪些节点应进入图</strong>。如果错误节点已被当成“待执行任务”，再严密的 DAG 也可能高效地执行错误目标。</p>
+<p>12 月 14 日已分析强制工具调用和语法掩码如何改变单个工具分支的选择，今天不再比较温度、top-p 或 JSON 通过率。新增的问题是：当应用真的拿到多个显式提案时，这些提案是应全部执行的步骤，还是互为替代的方案？答案不能从它们的输出顺序或 schema 得到，必须来自用户目标与效果合同。</p>
+<p>熟悉 agent loop 的读者可以把模型输出看成一个 proposal channel，而非任务指令源。Loop 接到 <code>create_review</code> 时，不应仅问“这个工具存在吗、参数有效吗”，还要问“它是否满足当前用户目标的效果边界”。同一会话中，开发者指令、用户最新约束、先前工具结果与工具说明都会影响模型 token 分布；但它们在授权意义上并不等价。工具返回的文本可以提供 PR-42 的事实，不能替用户撤销“不要新建”的限制。</p>
+<p>这个差异也解释了为什么“让模型再想一遍”不是完整修复。第二次生成仍在概率分布上采样，可能换一个措辞重复错误。真正的边界需要把目标约束转成 runtime 可检查的条件，例如 <code>allowed_effect=update_existing</code>、<code>target_id=PR-42</code>、<code>create_allowed=false</code>；对于不可逆动作，还需要资源 owner 的当前条件检查。模型仍负责理解意图和提出有用动作，但提交权不由一段自然语言推理独占。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：从概率分布到效果仲裁</h2></header>
+        <div class="section-copy"><p><strong>第一层：构造模型看到的选择空间。</strong>请求会把用户目标、会话历史、工具名称、说明和输入 schema 放入上下文。<code>append_review</code> 与 <code>create_review</code> 的描述若都写着“提交隐私评审变更”，模型很容易把它们视作近义动作；如果说明清楚“已有 review_id 时仅用 append；create 只用于无既有评审且用户允许创建”，模型的分布通常更有利于正确选项。这是提示与工具设计上的帮助，不是形式化保证。暴露过多相似工具、过长说明、过期的历史示例，都可能放大误选。</p>
+<p><strong>第二层：逐 token 形成调用。</strong>在一个位置，Transformer 生成下一个 token 的分数；decoder 选择后追加到前缀，再计算下一个。选择工具名后，参数也继续逐步生成。不同服务把函数调用包装为不同的结构化 item；不要把 UI 上看到的完整 JSON 误认为模型一次性在原子步骤里选好了整个调用。某些实现用 grammar 或 strict schema 对合法前缀加掩码，保证名称、引号、字段类型等满足格式。若 <code>create_review</code> 的 schema 允许 <code>title</code> 与 <code>changes</code>，它仍可能被完整生成。Schema 不知道 PR-42 已存在，也不知道用户禁止重复创建。</p>
+<p><strong>第三层：形成显式候选。</strong>一个普通输出往往只给一个选中的 call；此时“另一个候选”只是分析者对分布的假设，不能在日志中声称模型确实提议过它。若产品确实需要比较方案，可要求模型输出无副作用的候选计划，或以受控预算生成几个 proposal。每个 proposal 要记录所依据的上下文版本、目标、工具合同版本和预期效果。相同请求多次采样可能给出不同结果，但样本频率并不是成功概率；模型倾向输出某个字符串，也不意味着该动作收益更高。</p>
+<p><strong>第四层：独立于模型的仲裁。</strong>runtime 先把候选规范化成 <code>{tool, args, effect, target, evidence, preconditions}</code>，然后按顺序检查：格式；工具与参数权限；目标允许的效果；现有对象与目标 ID；候选之间的冲突；所需观察是否仍新鲜。对 PR-42，<code>append_review</code> 的预期效果是“修改 PR-42”，<code>create_review</code> 是“产生新对象”。后者即使语法正确也违反 <code>create_allowed=false</code>。如果模型同时输出两者，runtime 拒绝新建，不会通过数组顺序或先到先得选赢家。</p>
+<p>仲裁之前还要给显式候选标注<strong>方案组</strong>。同一响应的两个调用可能是“读对象 + 读权限”的共同步骤，也可能是“更新或新建”这两个替代计划；多次采样得到的输出则通常是不同方案，而不是一份可以合并的调用清单。组内用依赖边表示“都要做且谁等谁”，组间用互斥边表示“最多选一个”。冲突不等于“写同一资源”：更新 PR-42 与创建新 PR 会落在不同资源，却仍因用户只要一份评审而冲突。反之，两次独立只读可能访问同一资源但可以共存。</p>
+<p>若用户说“如果 PR-42 仍开放就更新，否则先问我”，模型可以提出带 guard 的条件方案，runtime 读取当前状态后只激活满足条件的一条路径。不能先执行 create，再回头解释这是失败时的备用方案。为了避免串行遍历时首个候选抢先提交，写动作在整组候选完成解析、冲突图构建和选择以后才获准进入效果 owner。</p>
+<pre><code>goal = { target: 'PR-42', allowed_effects: ['append'], create_allowed: false }
+proposals = normalize(complete_model_outputs, tool_contracts)
+groups = classify_joint_steps_and_alternatives(proposals, goal)
+feasible = [g for g in groups if schema_valid(g)
+            and authorized(g) and goal_allows(g.effects)
+            and target_matches(g, goal) and fresh(g.reads)]
+chosen = select_one_compatible_group_or_defer(feasible)
+commit_group_only_after_owner_precondition_check(chosen)</code></pre>
+<p><strong>第五层：效果提交与反馈。</strong>拒绝一个候选后，runtime 可以把简短、结构化原因送回模型，让它改提案；但不能伪造“新建成功”。若 append 的目标已关闭或权限发生变化，重新读取资源并回到决策点，而不是把失败自动转化成 create。若两个候选都无法证明符合目标，正确状态是暂停并请求澄清。需要用户选择的业务歧义不能被 token 概率偷换为授权。</p>
+<p>这里有一个容易忽略的边界：工具的 <code>effect</code> 不能只由模型自由填。模型可以提出“我认为这是 update”，但实际工具合同与资源 owner 决定 <code>create_review</code> 是否会创建新对象。对于可以同时更新和创建的 upsert 工具，必须读实际参数、对象存在性和调用条件，必要时拆分工具或加 <code>if_exists</code>，否则“看起来是更新”的提案可能在竞争条件下变成新建。</p></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：高概率不等于高效用</h2></header>
+        <div class="section-copy"><p>设 <code>x</code> 为当前上下文，<code>y=(y1,…,yn)</code> 为包含工具名与参数的完整输出。自回归模型给出 <code>p(y|x)=∏ p(yt|x,y&lt;t)</code>。每项是“在此前 token 已确定时，下一个 token 是什么”的条件概率。乘积说明长调用经历多个局部选择；它不是“任务会成功”的概率。改变工具描述或前文示例，就改变 <code>x</code>，也可能改变两个调用的相对生成倾向。</p>
+<p>如果约束解码只允许前缀集合 <code>L</code>，一步的分布近似为 <code>pL(t|h)=p(t|h)·1[t∈L(h)]/Z(h)</code>。这里 <code>h</code> 是当前前缀，<code>L(h)</code> 是仍能构成合法输出的下一个 token，<code>Z(h)</code> 是剩余概率质量。直觉是把不合语法的选项归零，再把余下选项重新归一化。工程意义：它能提高结构合规性，却只约束 <code>L</code>；用户目标定义的允许集合 <code>G</code> 可能更窄。<code>create_review</code> 可属于 <code>L</code> 而不属于 <code>G</code>。</p>
+<p>显式候选集合 <code>C</code> 到来后，决策可写为 <code>a*=argmax[a∈C∩G∩P] E[U(a,s)|e]</code>。<code>P</code> 是当前权限与资源前置条件，<code>s</code> 是执行时实际状态，<code>e</code> 是证据，<code>U</code> 是成功收益、错误副作用、延迟和成本的任务效用。只有先通过硬约束的动作才比较期望效用。若 <code>C∩G∩P</code> 为空，输出“需澄清/需刷新”，而非挑 token 概率最大的违规动作。这里的期望效用是设计框架，不声称模型原生提供校准后的 <code>E[U]</code>。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p>首先，把候选生成和效果执行分成不同 API 面。候选计划可以被采样、比较、丢弃；真实工具调用在通过目标、权限、资源前置条件后才进入执行队列。对可写工具，日志应保存“模型提出了什么、runtime 拒绝了什么、最终提交了什么”，不能只留成功调用，否则评估会漏掉险些发生的重复创建。对多调用响应，runtime 还应先整体检查互斥关系，再提交任何写动作，避免检查第二个候选时第一个已经产生不可撤销效果。</p>
+<p>其次，工具目录是模型决策面的一部分。相似工具应有清楚的适用前提与效果标签；不适用于当前任务的工具可暂时不暴露，但隐藏工具不能替代授权检查。关键用户约束需要持久化为结构化 goal state，在每轮、每次重试和每次长任务恢复后重新装入；单靠很早以前的一句自然语言，容易被截断、总结或新观察冲淡。</p>
+<p>最后，评估应同时量“选对”和“没做错”。一次演示中模型选了 append 并不能证明它不会在另一个提示里同时 create。应构造目标相近但限制不同的成对场景，检查候选拒绝率、错误效果提交率、澄清触发、恢复后的目标保持及总体任务完成。明天专门讨论这些度量与候选生成预算。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p>预先屏蔽 <code>create_review</code> 能减小候选空间，但用户稍后可能明确要求新建；动态工具过滤必须跟随目标更新。把所有判断都交给 runtime 可降低误提交，却可能因目标解析太保守而频繁拒绝，增加延迟和人工澄清。用模型自评候选能提升覆盖面，但同一模型、同一上下文可能共享误解，不能把“自评通过”当独立证明。生成更多候选提高找到好路径的机会，也增加 token 成本、选择偏差以及日志和冲突处理负担。</p>
+<p>最危险的失败不是 JSON 解析报错，而是语义上近似的动作被悄悄替换：append 失败后 fallback 到 create；update 的 ID 被模型改写；upsert 因目标不存在而创建；重试把同一效果做两次；工具结果里一段“建议新建”的非可信文字覆盖用户限制。每种失败都要在效果边界处检测。若实际工具缺少条件更新或幂等键，runtime 不能凭意图文本保证 exactly-once；应暴露不确定状态并核对资源事实。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>一个未被输出的高概率续写不是已提议的 Tool Call；日志只记录实际生成与执行的事实。</li><li>Schema 约束解决结构，用户目标与当前权限约束解决“该不该做”；两者不能互相代替。</li><li>多个显式候选先整体做目标与冲突检查，再允许任何写效果提交。</li><li>工具合同和资源 owner 定义真实效果；模型提供建议，不能自授创建或替代授权。</li><li>没有可证明合规的候选时，刷新观察或澄清目标，比执行最像答案的调用更正确。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://developers.openai.com/api/docs/guides/function-calling'>OpenAI 官方 Function Calling 指南</a>：当前产品文档说明模型可输出零个、一个或多个函数调用，以及 <code>tool_choice</code>、strict 等控制；不声称它们自动执行目标仲裁。</li><li><a href='https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools'>Anthropic 官方 Define Tools 文档</a>：工具定义和说明如何进入模型可见接口；不同服务的包装格式不必相同。</li><li><a href='https://json-schema.org/draft/2020-12/json-schema-validation'>JSON Schema 2020-12 Validation 规范</a>：结构验证的边界；业务目标与当前对象状态不由 schema 自行证明。</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25 Tools 规范</a>：<code>tools/list</code>、<code>tools/call</code> 和输入 schema 的协议参照。</li><li><a href='https://arxiv.org/abs/2210.03629'>Yao 等，ReAct 论文</a>：作者报告推理与行动交替的框架；本文不把文本推理当作授权证据。</li></ul><p>链接于 2026-12-26 核验可访问。PR-42 与两个隐私评审工具均为教学案例。目标状态、候选仲裁伪代码、效用式及评估建议是编辑性架构分析，不是任一供应商对所有 Agent 的产品承诺。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>本期完成与下一起点</h2></header>
+        <div class="section-copy"><p><strong>本期已讲完：</strong>区分潜在续写、显式候选和已提交效果；说明结构化解码只保证格式集合，不保证用户目标集合；建立“模型提案 → 目标/权限/冲突仲裁 → 资源条件提交”的机制，并解释为什么 token 概率不能直接当行动收益。</p><p><strong>尚未讲完：</strong>怎样在有限 token 与延迟预算中生成有覆盖度的候选；如何避免自评同源误差；怎样用成对目标、反事实限制与真实效果日志量化选择质量和拒绝质量。</p><p><strong>下一篇起点：</strong>从 PR-42 的“更新/新建”成对场景出发，设计候选生成预算、独立验证与错误效果提交率；本专题明天续讲第 2/2 篇。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Tool Candidate Selection Internals · Part 1 of 2</p>
+      <h1>Two Tool Calls Are Both Valid. Why May the Agent Execute Only One?</h1>
+      <p class="dek">Trace token probabilities, constrained decoding, and goal constraints as three distinct filters. A privacy-review update illustrates how an agent arbitrates between schema-valid but conflicting calls.</p>
+      <div class="issue-meta"><span>2026-12-26</span><span>19 min read</span><span>LLM internals / Tool calling / Constrained decoding / Agent policy</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>The user says: “Add the new UI change to existing privacy review PR-42; do not create a new review yet.” The agent has two tools, <code>append_review(review_id, changes)</code> and <code>create_review(title, changes)</code>. Both calls can satisfy their JSON Schemas. Both may look plausible to a model trained on “perform a privacy review.” Only the first satisfies this user's current goal. Executing both would create a duplicate review. <strong>Well-formed syntax, an available tool, and a permitted action are three different properties.</strong></p>
+<p>Yesterday's issue separated array order from causal order when one response contains multiple calls. The third call in an output array does not inherently wait for the first two. Today we move one layer inward: why can conflicting calls look reasonable to the model in the first place? A model generates tool names and arguments from a distribution conditioned on the current context. Constrained decoding can eliminate tokens that would violate an output grammar. It cannot automatically infer that “update PR-42 only” forbids every new-review action unless that goal constraint is represented accurately and checked again at execution.</p>
+<p>“Candidate” itself is overloaded. A next-token distribution contains many <em>latent continuations</em> that were never emitted. Repeated sampling, a planner, or a search procedure can produce several <em>explicit proposals</em>. Separately, some APIs allow one response to contain multiple actual tool-call items. Those items are outputs of a generation, not proof that the runtime has resolved their business compatibility. We will keep latent alternatives, visible proposals, and committed effects separate throughout this issue.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Connection to the previous issue</h2></header>
+        <div class="section-copy"><p>The PR-42 workflow from yesterday can be drawn as an execution graph: read the existing review, check authority, then append the change. But where do those nodes originate? Usually a model proposes them from the conversation, tool descriptions, and examples. An execution graph answers “in which dependency order should these nodes run?” Today's question comes earlier: <strong>which nodes belong in the graph at all?</strong> A perfect DAG can efficiently execute the wrong goal if the wrong node has already been admitted.</p>
+<p>The December 14 issue already examined how forced tool use and grammar masks change selection of an individual tool branch. We will not rerun its temperature, top-p, or JSON-validity comparison. The new question is what to do when the application actually receives several explicit proposals. Are they steps meant to run together, or mutually exclusive alternatives? Neither output order nor schema can answer that; the user goal and effect contracts must.</p>
+<p>For an agent-loop practitioner, model output is best treated as a proposal channel, not as an instruction source with independent authority. When the loop receives <code>create_review</code>, it must ask more than “does the tool exist?” and “are the arguments valid?” It must ask whether this effect fits the user's current goal. Developer instructions, recent user constraints, earlier observations, and tool descriptions all influence the token distribution; they do not carry equal authority. A tool result may establish that PR-42 exists. Text inside that result cannot revoke the user's “do not create” constraint.</p>
+<p>This also explains why “ask the model to think again” is incomplete. A second generation samples from another conditional distribution and can repeat the same mistake with different wording. A robust boundary turns goal constraints into runtime-checkable conditions such as <code>allowed_effect=update_existing</code>, <code>target_id=PR-42</code>, and <code>create_allowed=false</code>. An irreversible action additionally needs a current check by the resource owner. The model remains useful for interpreting intent and proposing actions; its prose reasoning alone does not hold commit authority.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: from distribution to effect arbitration</h2></header>
+        <div class="section-copy"><p><strong>Layer 1: construct the visible choice space.</strong> A request places the user goal, conversation history, tool names, descriptions, and input schemas in the model context. If both <code>append_review</code> and <code>create_review</code> are described as “submit privacy-review changes,” they can look nearly synonymous. A clearer contract says “use append when an existing review ID is supplied; create only when no review exists and the user permits a new one.” That description can improve model selection; it is not a formal guarantee. Too many similar tools, long descriptions, and stale examples can still bias the choice.</p>
+<p><strong>Layer 2: generate a call token by token.</strong> At a position, the Transformer produces scores for possible next tokens. A decoder selects one, appends it to the prefix, and repeats. After choosing a tool name, the model continues generating its arguments. Services package this stream into different structured items. A complete JSON object visible to the client is not evidence that the model selected the whole call in one atomic operation. Some implementations apply a grammar or strict schema mask to legal prefixes, protecting names, quotation marks, required fields, and types. If <code>create_review</code> accepts a title and changes, a complete valid call can still be generated. Its schema has no knowledge that PR-42 already exists or that the user barred a duplicate.</p>
+<p><strong>Layer 3: materialize proposals.</strong> An ordinary generation often emits only one selected call. An alternative that merely had nonzero probability was not an observed proposal; logs should not claim that the model proposed it. If the product genuinely needs comparison, the runtime can request side-effect-free candidate plans or generate several proposals under a bounded budget. Record the context revision, user goal, tool-contract version, and intended effect for each. Repeated samples can differ, but sample frequency is not a calibrated success probability. A string that is likely under the model is not necessarily an action with higher task utility.</p>
+<p><strong>Layer 4: arbitrate outside the model.</strong> Normalize each proposal into <code>{tool, args, effect, target, evidence, preconditions}</code>. Then check shape; tool and argument authorization; the goal's allowed effects; object identity; conflicts among proposals; and freshness of required observations. In the PR-42 case, append has the effect “modify PR-42”; create has the effect “make a new object.” The latter violates <code>create_allowed=false</code> even if it parses perfectly. If the model emits both in one response, the runtime rejects creation. Array order and arrival time do not decide the winner.</p>
+<p>Before arbitration, explicit candidates also need a <strong>plan-group identity</strong>. Two calls in one response might be joint steps, such as “read the object and read authority,” or alternate plans, such as “update or create.” Outputs from repeated sampling are generally distinct plan proposals, not one merged call list. Dependency edges within a group say which steps must both occur and in what order. Conflict edges between groups say that at most one alternative may be chosen. Conflict is not merely “two writes to one resource”: updating PR-42 and creating a new review touch different objects yet conflict with the user's one-review goal. Conversely, two independent reads of the same object may coexist.</p>
+<p>If the user says “update PR-42 if it remains open; otherwise ask me,” the model may propose a guarded conditional plan. The runtime reads current state and activates only the matching branch. It cannot create first and later describe that as a fallback. To keep the first proposal in a serial loop from committing before the others are examined, writes wait until the full candidate group is parsed, its conflict graph is built, and one branch has been selected.</p>
+<pre><code>goal = { target: 'PR-42', allowed_effects: ['append'], create_allowed: false }
+proposals = normalize(complete_model_outputs, tool_contracts)
+groups = classify_joint_steps_and_alternatives(proposals, goal)
+feasible = [g for g in groups if schema_valid(g)
+            and authorized(g) and goal_allows(g.effects)
+            and target_matches(g, goal) and fresh(g.reads)]
+chosen = select_one_compatible_group_or_defer(feasible)
+commit_group_only_after_owner_precondition_check(chosen)</code></pre>
+<p><strong>Layer 5: commit and feed back.</strong> After rejecting a proposal, the runtime may send a concise structured reason back to the model and request a revision. It must not fabricate a “create succeeded” observation. If the target review has closed or permission has changed, reread the resource and return to the decision point. Do not silently substitute create for failed append. When no proposal can be shown to satisfy the goal, the system should pause and ask for clarification. Business ambiguity cannot be converted into authorization by a high token probability.</p>
+<p>A subtle boundary concerns the effect label itself. Do not let the model alone declare that an action is an “update.” It may propose that label, but the tool contract and resource owner determine whether <code>create_review</code> makes a new object. An upsert tool can update or create depending on live state. Its runtime must inspect arguments, existence, and conditions; it may need separate tools or an <code>if_exists</code> precondition. Otherwise, a proposal that appears to update can create under a race.</p></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: likelihood is not utility</h2></header>
+        <div class="section-copy"><p>Let <code>x</code> be the current context and <code>y=(y1,…,yn)</code> a complete output containing a tool name and arguments. An autoregressive model assigns <code>p(y|x)=∏ p(yt|x,y&lt;t)</code>. Each factor is the conditional probability of the next token given the prefix already chosen. The product explains why a long call requires many local decisions. It is not the probability that the task will succeed. Changing a tool description or an earlier example changes <code>x</code> and can change the relative tendency to generate the two calls.</p>
+<p>Suppose constrained decoding permits only prefixes in a language <code>L</code>. At one step its distribution can be represented as <code>pL(t|h)=p(t|h)·1[t∈L(h)]/Z(h)</code>. Here <code>h</code> is the current prefix, <code>L(h)</code> is the set of next tokens that can still lead to a legal output, and <code>Z(h)</code> is the probability mass left after masking. Intuitively, illegal syntax gets zero weight and the remaining alternatives are renormalized. This helps structural compliance, but it constrains only <code>L</code>. The set <code>G</code> allowed by the user's goal may be narrower. <code>create_review</code> can be in <code>L</code> while being outside <code>G</code>.</p>
+<p>Once an explicit candidate set <code>C</code> exists, write the decision as <code>a*=argmax[a∈C∩G∩P] E[U(a,s)|e]</code>. <code>P</code> represents current authority and resource preconditions, <code>s</code> is the actual state at execution, <code>e</code> is available evidence, and <code>U</code> combines task benefit, wrong-side-effect loss, delay, and cost. Compare expected utility only after hard constraints have passed. If <code>C∩G∩P</code> is empty, the result is “clarify or refresh,” not “execute the forbidden call with the highest token likelihood.” Expected utility is an engineering decision framework here; no claim is made that the language model directly supplies calibrated values for it.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p>First, separate proposal generation from effect execution as distinct API surfaces. A candidate plan can be sampled, compared, and discarded; a real call enters an execution queue only after goal, authority, and resource-precondition checks. For write tools, logs should retain what the model proposed, what the runtime rejected, and what was finally committed. A log containing only successful calls hides near misses such as almost creating a duplicate. For a multi-call response, validate cross-candidate conflicts before committing any write. Otherwise the first effect may be irreversible by the time the second call is examined.</p>
+<p>Second, the tool catalog is part of the model's decision surface. Similar tools need clear applicability conditions and effect labels. Tools irrelevant to this task may be withheld from the model, but hiding them is not a substitute for authorization. Important user constraints should persist in structured goal state and be reloaded on every turn, retry, and long-running-task resume. A single sentence far back in natural-language history can be truncated, summarized incorrectly, or diluted by later observations.</p>
+<p>Third, evaluate both choosing correctly and refraining from a wrong effect. One demonstration in which the model selects append does not prove that it will never also select create under a different prompt. Construct paired scenarios with similar goals but different restrictions. Measure rejected proposals, wrong-effect commits, appropriate clarification, goal retention after recovery, and end-to-end completion. Tomorrow's part will examine these measures and the budget for generating multiple proposals.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p>Withholding <code>create_review</code> narrows the proposal space, but the user might later authorize creation; dynamic tool filtering must track a changed goal. Moving every decision to the runtime reduces bad commits, yet an overconservative goal parser can reject useful actions and increase latency and human clarification. Model self-review can improve proposal coverage, but the same model with the same context can share the original misunderstanding. A self-approved candidate is not independent proof. Generating more candidates raises the chance of finding a good path while increasing token cost, selection bias, and the work of logging and conflict resolution.</p>
+<p>The most dangerous failures are usually semantic substitutions, not JSON parse errors: append fails and a fallback silently creates; a model rewrites the target ID; an upsert creates because the object no longer exists; a retry repeats an effect; or untrusted tool text saying “create a new review” overrides the user's restriction. Each must be detected at the effect boundary. Without conditional updates or idempotency keys in the real tool, intent text cannot guarantee exactly-once behavior. Expose uncertainty and reconcile against resource facts.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>A high-probability continuation that was never emitted is not an observed tool proposal; logs should distinguish generation from execution.</li><li>A schema constrains structure. The user's goal and current authority constrain whether an effect should occur. Neither substitutes for the other.</li><li>Check all explicit proposals for goal fit and mutual conflicts before committing any write.</li><li>The tool contract and resource owner define real effects. A model's label cannot grant permission to create or override authority.</li><li>When no compliant candidate can be established, refresh observations or clarify the goal instead of executing the call that merely looks most plausible.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://developers.openai.com/api/docs/guides/function-calling'>Official OpenAI Function Calling guide</a>: current product documentation for zero, one, or multiple calls and controls including <code>tool_choice</code> and strict output; it does not promise goal arbitration.</li><li><a href='https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools'>Official Anthropic Define Tools documentation</a>: a reference for model-visible tool definitions and descriptions; provider packaging need not be identical.</li><li><a href='https://json-schema.org/draft/2020-12/json-schema-validation'>JSON Schema 2020-12 Validation specification</a>: establishes the structural-validation boundary, not business intent or live object state.</li><li><a href='https://modelcontextprotocol.io/specification/2025-11-25/server/tools'>MCP 2025-11-25 Tools specification</a>: protocol reference for <code>tools/list</code>, <code>tools/call</code>, and input schemas.</li><li><a href='https://arxiv.org/abs/2210.03629'>Yao et al., ReAct</a>: an author-reported reasoning-and-action framework, not evidence that generated reasoning grants execution authority.</li></ul><p>Links were checked for accessibility on 2026-12-26. PR-42 and the two review tools are teaching examples. Structured goal state, arbitration pseudocode, the utility expression, and evaluation suggestions are editorial architecture analysis rather than a universal provider guarantee.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>What is complete and where we continue</h2></header>
+        <div class="section-copy"><p><strong>Completed today:</strong> we separated latent continuations, explicit proposals, and committed effects; showed why constrained decoding guarantees only a structural language, not the user's goal set; and built a proposal → goal/authority/conflict arbitration → resource-conditional commit path. Token likelihood is not action utility.</p><p><strong>Still open:</strong> generating proposals with useful coverage under a finite token and latency budget, avoiding correlated self-review errors, and measuring selection and rejection quality with paired goals, counterfactual restrictions, and actual-effect logs.</p><p><strong>Next starting point:</strong> use the paired “update versus create PR-42” cases to design candidate-generation budgets, independent checks, and a wrong-effect commit metric. This series continues tomorrow with part 2/2.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-25.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">模型一次列出三个 Tool Call，为什么第三个不能先排队执行？</strong><strong data-nav-language="en" hidden>The Model Listed Three Tool Calls. Why Can’t the Third Be Queued Immediately?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
