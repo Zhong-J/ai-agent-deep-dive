@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-27",
-  "latestIssueDate": "2026-12-27",
+  "generatedAt": "2026-12-28",
+  "latestIssueDate": "2026-12-28",
   "completedTopics": [
     "agent-tool-candidate-budget-verification-wrong-effect-evaluation",
     "agent-multiple-tool-calls-output-order-causal-dependencies",
@@ -104,6 +104,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-28",
+      "topicId": "agent-goal-revision-barrier-inflight-tool-effects",
+      "seriesId": "goal-revision-barrier-internals",
+      "part": 1,
+      "complete": false
+    },
     {
       "date": "2026-12-27",
       "topicId": "agent-tool-candidate-budget-verification-wrong-effect-evaluation",
@@ -833,5 +840,26 @@
       "complete": false
     }
   ],
-  "pendingSeries": null
+  "pendingSeries": {
+    "id": "goal-revision-barrier-internals",
+    "nextPart": 2,
+    "established": {
+      "zh": [
+        "用户目标修订形成可持久化的 goal epoch 接收事件，而非仅替换 prompt",
+        "旧 proposal 与 queued write 在派发前失效，在途 read 隔离为带来源事实",
+        "已派发 write 的取消请求不证明未发生效果，必须按 operation ID 对账",
+        "owner 侧原子目标与资源条件可在提交点 fence；仅有 host 检查仍有竞态"
+      ],
+      "en": [
+        "A user goal revision creates a durable goal-epoch acceptance event rather than merely replacing prompt text",
+        "Old proposals and queued writes are invalidated before dispatch; in-flight reads become quarantined sourced facts",
+        "Cancellation of a dispatched write does not prove nonoccurrence; reconcile by operation ID",
+        "Atomic owner-side goal and resource conditions can fence commit; host-only checks leave a race"
+      ]
+    },
+    "next": {
+      "zh": "第 2/2 篇从迟到的 get_reviewers 结果出发，判定事实的选择性复用与旧决定失效，建立依赖闭包式重规划和可重复的竞态注入评测。",
+      "en": "Part 2/2 starts with a late get_reviewers result: selectively reuse facts while invalidating old decisions, then design dependency-closure replanning and repeatable race-injection evaluation."
+    }
+  }
 }

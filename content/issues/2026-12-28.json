@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-28",
+  "slug": "goal-revision-barrier-inflight-tool-effects",
+  "readingMinutes": 19,
+  "topicId": "agent-goal-revision-barrier-inflight-tool-effects",
+  "series": {
+    "id": "goal-revision-barrier-internals",
+    "title": {
+      "zh": "目标修订屏障内核",
+      "en": "Goal Revision Barrier Internals"
+    },
+    "part": 1,
+    "total": 2,
+    "complete": false
+  },
+  "title": {
+    "zh": "用户改了目标，在途 Tool Call 还能回来吗？",
+    "en": "The User Changed the Goal. What Happens to In-Flight Tool Calls?"
+  },
+  "dek": {
+    "zh": "把目标修订视作一个运行时切换点：废弃旧候选、阻止未派发写入、隔离旧读取，并先对账已派发效果，再在新目标下重规划。",
+    "en": "Treat a goal revision as a runtime cutover: invalidate old proposals, fence undispatched writes, quarantine old reads, reconcile dispatched effects, and replan under the new goal."
+  },
+  "tags": [
+    "Agent runtime",
+    "Goal revision",
+    "Cancellation",
+    "Fencing",
+    "Durable execution"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>Agent 正处理 PR-42。旧目标是“补齐 UI 变更后提交审批”。它已经派发只读 <code>get_reviewers(PR-42)</code>，并在早先检查通过后派发写入 <code>submit_for_approval(PR-42, operation_id=O7)</code>；后者尚未返回。此时用户发来新指令：“先别提交审批，只保留一份私人草稿。”还在队列中的 <code>notify_team</code> 则根本未派发。三种工作都属于旧目标，但必须得到不同处理：队列通知可直接拦住；在途读取可以收回为带来源的事实但不能自动推动旧计划；在途提交是否生效必须按 O7 向资源系统对账。</p>\n<p>目标修订不是“把 prompt 最后一条换掉”或“取消所有 Promise”。新的用户消息改变了今后动作的授权边界，却不会让已经发生的外部效果消失。一个取消信号可能只让本地等待提前结束；远端请求可能已经提交、正在排队，或明确未执行。若 Agent 在未知状态下回答“我已停止提交”，它陈述的是意图而不是事实。若它直接启动“私人草稿”新路线，还可能和刚发生的审批提交相冲突。</p>\n<p><strong>今日命题：</strong>接受新目标时应建立可持久化的 goal epoch 屏障。屏障将旧 epoch 的候选、已排队调用、在途读取和在途写入分别处理；新计划不能把旧结果当当前授权，也不能因为撤销请求就假定旧效果未发生。明天再讨论：哪些旧读取可以有条件复用，以及怎样系统性测试这条切换边界。</p>",
+        "en": "<p>The agent is working on PR-42. The old goal is to add the UI change and submit the review for approval. It has dispatched a read-only <code>get_reviewers(PR-42)</code> and, after earlier checks, a write <code>submit_for_approval(PR-42, operation_id=O7)</code>. The write has not returned. The user now says, “Do not submit it yet; keep a private draft for me.” A queued <code>notify_team</code> call has not been dispatched at all. These are all pieces of the old goal, but they require different handling. The queued notification can be stopped. The in-flight read may yield a sourced fact, but cannot automatically advance the old plan. Whether the dispatched submission took effect must be reconciled against the resource system using O7.</p>\n<p>A goal revision is not just replacing the last line of the prompt or cancelling every Promise. The new user message changes the authority for future action; it cannot erase an effect that has already happened elsewhere. A cancellation signal may only stop the local wait. The remote request may already have committed, still be queued, or definitely not have run. If the agent answers “I stopped the submission” while that state is unknown, it reports its intention as fact. If it immediately starts a private-draft route, the new route may conflict with a submission that just occurred.</p>\n<p><strong>Today's proposition:</strong> accepting a new goal should establish a durable goal-epoch barrier. The barrier treats old proposals, queued calls, in-flight reads, and in-flight writes differently. A new plan cannot treat old results as current authority, and a cancellation request is not proof that an old effect did not occur. Tomorrow we will examine when an old read can be reused conditionally and how to test the cutover systematically.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "连接已有知识：三种版本切换不能混同",
+        "en": "Connection: three kinds of cutover"
+      },
+      "html": {
+        "zh": "<p>前两篇把模型输出区分为潜在续写、显式工具候选和真实效果，并要求候选在提交前接受当前用户目标检查。今天的目标恰好在这个检查与远端效果之间变化：候选池属于旧目标，新消息建立新目标。若 Agent 只修改下一轮 prompt，旧队列仍可能继续派发；若只清空队列，已派发的 O7 仍可能在远端成功。必须把模型上下文、运行时队列和资源真实状态三层分别处理。</p>\n<p>11 月 12 日我们讲过“旧记忆说尽早发草稿，新目标还允许吗”，重点是历史偏好不能覆盖新目标；12 月 12 日讨论暂停期间模型与 policy 升级，重点是恢复时版本向量和迁移。今天讨论的是不同的并发窗口：<strong>用户目标已被运行时接受，而旧目标的若干工具调用仍在执行</strong>。新目标并非模型猜测，也不是工具输出的提示，而是用户在任务中的正式修订。它必须占据明确的事件顺序，才能判定某个效果是在修订前还是修订后被许可。</p>\n<p>一个实用的系统把目标当带版本的任务合同，例如 <code>goalEpoch=7</code> 要求提交审批，<code>goalEpoch=8</code> 要求私人草稿。epoch 是运行时接受用户修订时递增的逻辑版本，不是时钟秒数。每份计划、每个调用、每条读结果都带上其创建 epoch。这样“旧数据是否仍有事实价值”与“旧决定是否仍获授权”可以分开问，而不是用一条笼统的“过期”标签吞掉两者。</p>",
+        "en": "<p>The last two issues separated latent model continuations, explicit tool proposals, and real effects, then required candidates to pass the current user-goal check before commit. Today the goal changes between that check and the remote effect. The proposal pool belongs to the old goal; the user's new message establishes a new one. Editing only the next model prompt leaves old calls in the runtime queue. Clearing only the queue cannot recall O7, which has already been dispatched. Model context, runtime scheduling, and real resource state need separate treatment.</p>\n<p>On November 12 we studied a remembered preference to “send drafts early” under a changed goal. That issue concerned historical preference losing to current authority. On December 12 we studied model and policy upgrades while a task was paused, emphasizing version vectors and migration on resume. Today's window is different: <strong>the runtime has accepted a new user goal while calls authorized under the old goal are still running</strong>. The new instruction is neither a model guess nor a suggestion inside tool output. It is a user-authored revision in this task, and it needs a clear place in the event order so the system can determine which effects were permitted before or after it.</p>\n<p>A useful runtime treats the goal as a versioned task contract. For example, <code>goalEpoch=7</code> permits submitting the review, while <code>goalEpoch=8</code> asks for a private draft. The epoch increments when the runtime accepts the revision; it is a logical version, not a wall-clock timestamp. Every plan, call, and read result carries the epoch in which it originated. “Does this old result still describe a useful fact?” then becomes a separate question from “Does this old decision still have authority?” A single generic “stale” label should not collapse them.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "机制：从接收修订到重新规划",
+        "en": "Mechanism: accept, fence, reconcile, replan"
+      },
+      "html": {
+        "zh": "<p><strong>第一步：给修订一个可审计的接收点。</strong>用户消息进入任务控制面时，先持久化 <code>GoalRevised(old=7,new=8)</code> 事件、用户原文、解析后的允许/禁止效果和消息 ID，再对用户确认“新目标已收到”。这是 runtime 的顺序边界；不能靠本机显示时间或流式输出顺序判断先后。对“只留私人草稿”，新合同可写为 <code>allowed_effects={save_private_draft}</code>、<code>forbidden_effects={submit_approval,notify_team}</code>。解析有歧义时，先 hold 有副作用动作并求证，不能先执行再解释。</p>\n<p><strong>第二步：冻结旧 epoch 的尚未派发效果。</strong>旧模型响应、旧计划 DAG、调度队列和后台重试都要按 epoch 查找。<code>notify_team</code> 仍是 queued，就标记 <code>discarded_by_goal_8</code>，绝不发出；一个仅处于 proposal 状态的 <code>submit_for_approval</code> 也同样废弃。新模型轮次不得通过旧 call ID 或缓存计划重新激活它们。取消子任务的等待可减少资源消耗，但真正的保证来自派发处的版本检查：拿到执行槽位时再读当前 goal epoch，而不是仅在最初排队时检查一次。</p>\n<p><strong>第三步：隔离已派发的读取。</strong><code>get_reviewers</code> 可能晚到。它的响应仍可能是 PR-42 当时的真实数据，runtime 应连同查询参数、资源 revision、观察时间与 <code>originGoalEpoch=7</code> 存入证据账本。它不能原样追加到 epoch 8 的模型上下文并继续“找到审阅人→提交审批”的旧路径。新计划若确实需要审阅人信息，再按新目标和资源有效期判断能否复用；否则只保留为历史轨迹。把旧结果丢掉也不必然安全，因为审计可能需要它解释旧决定依据。</p>\n<p><strong>第四步：对已派发的写入做效果对账。</strong>O7 已离开本地进程。运行时可发取消请求，但同时应按稳定 operation ID 查询 owner 状态：<code>not_started</code>、<code>rejected</code>、<code>committed</code> 或 <code>unknown</code>。<code>not_started</code> 且 owner 能保证不再执行，才可称“未提交”；<code>committed</code> 要保留效果并告诉用户；<code>unknown</code> 必须持续核实或明确标注未决，不能盲重试。若业务允许撤回审批，那是一个在 epoch 8 重新授权的补偿动作，不是把 O7 从历史中擦掉。</p>\n<p><strong>第五步：建立资源侧 fence，再让新计划运行。</strong>最强的路径是 owner 在提交瞬间原子地检查目标 epoch、资源 revision 和权限：如果当前目标已从 7 变到 8，旧 submit 被拒绝。仅在请求里附 <code>goalEpoch=7</code> 不够；owner 必须在可线性化的同一顺序中看到修订，或校验已被撤销的 fencing token，异步复制的旧 epoch 仍可能错误放行。某些资源只支持 <code>If-Match</code> 一类资源版本条件，而不知道用户目标 epoch；这只能防止资源状态过期，不能自动防止目标已变。host 可以在派发前拒绝旧 epoch，但无法拦下已被远端接收的调用。缺少 owner fence 时，应承认存在竞态，并先对账 O7。只阻塞与 O7 冲突的私人草稿/通知效果，允许无关只读工作继续，避免目标变更把整个任务无谓地冻结。</p>\n<pre><code>on_user_goal_revision(message):\n  epoch = durable_log.append_goal_revision(message)\n  freeze_dispatch_where(call.goal_epoch &lt; epoch)\n  discard(old_proposals_and_queued_writes)\n  quarantine(inflight_reads, origin_epoch=epoch-1)\n  for write in inflight_writes:\n    request_cancel_if_supported(write)\n    reconcile_by_operation_id(write)\n  replan_allowed_branches(goal_epoch=epoch, known_effects=ledger)</code></pre>\n<p>这个伪代码没有承诺 <code>request_cancel</code> 会撤销副作用，也没有把 <code>replan</code> 设为等待所有调用完成的全局屏障。关键是按效果依赖做局部阻塞，并让每个新动作在当前目标和资源条件下重新过门。最终用户答复应区分“已阻止未派发通知”“审批提交已成功/明确未执行/尚待核实”和“私人草稿已保存”等事实，不能用一句“已停止旧任务”覆盖所有状态。</p>",
+        "en": "<p><strong>Step 1: give the revision an auditable acceptance point.</strong> When the user message reaches the task control plane, durably record a <code>GoalRevised(old=7,new=8)</code> event, the original user text, parsed allowed and forbidden effects, and the message ID. Then acknowledge that the new goal was received. This is the runtime ordering boundary. Local display time and streamed text order are insufficient to decide causality. For “keep only a private draft,” the new contract may say <code>allowed_effects={save_private_draft}</code> and <code>forbidden_effects={submit_approval,notify_team}</code>. If parsing is ambiguous, hold side effects and clarify before acting.</p>\n<p><strong>Step 2: fence undispatched effects from the old epoch.</strong> Find old model responses, plan DAG nodes, scheduler queue entries, and background retries by epoch. <code>notify_team</code> is still queued, so mark it <code>discarded_by_goal_8</code> and never send it. A proposed but not dispatched <code>submit_for_approval</code> is discarded too. A new model turn must not reactivate either through an old call ID or cached plan. Cancelling a local child task can save resources, but the actual guarantee belongs at dispatch: reread the current goal epoch when a call obtains an execution slot, not only when it entered the queue.</p>\n<p><strong>Step 3: quarantine dispatched reads.</strong> <code>get_reviewers</code> may return late. Its response can still describe a real past state of PR-42. Store it in an evidence ledger with query parameters, resource revision, observation time, and <code>originGoalEpoch=7</code>. Do not append it unexamined to the epoch-8 model context and continue the old “find reviewers → submit approval” branch. If the new plan actually needs reviewer information, decide under the new goal and the resource's freshness rules whether the fact can be reused. Otherwise keep it as historical evidence. Deleting the old result is not always safer, because the audit trail may need it to explain the old decision.</p>\n<p><strong>Step 4: reconcile dispatched writes.</strong> O7 has left the local process. The runtime may request cancellation, but it must also query the effect owner by stable operation ID. Relevant states include <code>not_started</code>, <code>rejected</code>, <code>committed</code>, and <code>unknown</code>. Only <code>not_started</code> with an owner guarantee that execution cannot still occur supports “not submitted.” A committed effect remains in history and must be disclosed to the user. An unknown effect must be investigated or explicitly reported as unresolved, not blindly retried. If the business permits withdrawing approval, that is a new compensating action authorized under epoch 8, not erasure of O7.</p>\n<p><strong>Step 5: put a fence at the owner, then run the new plan.</strong> The strongest path lets the owner atomically check goal epoch, resource revision, and authority at commit. If the current goal has moved from 7 to 8, the old submit is rejected. Merely attaching <code>goalEpoch=7</code> to a request is insufficient. The owner must see the revision in the same linearizable order, or validate a revoked fencing token; an asynchronously replicated old epoch could still admit the write. Some resources support a resource-version condition such as <code>If-Match</code> but know nothing about a user goal epoch. That can prevent a stale resource write; it cannot automatically prevent a write after a goal change. The host can reject an old epoch before dispatch, but cannot recall a call already accepted remotely. Without an owner fence, acknowledge the race and reconcile O7 first. Hold only new effects that conflict with O7; unrelated read-only work can continue rather than freezing the entire task.</p>\n<pre><code>on_user_goal_revision(message):\n  epoch = durable_log.append_goal_revision(message)\n  freeze_dispatch_where(call.goal_epoch &lt; epoch)\n  discard(old_proposals_and_queued_writes)\n  quarantine(inflight_reads, origin_epoch=epoch-1)\n  for write in inflight_writes:\n    request_cancel_if_supported(write)\n    reconcile_by_operation_id(write)\n  replan_allowed_branches(goal_epoch=epoch, known_effects=ledger)</code></pre>\n<p>This pseudocode does not promise that <code>request_cancel</code> undoes a side effect. Nor does <code>replan</code> require a global wait for every outstanding call. Block only branches that depend on an unresolved effect, and require each new action to pass current-goal and resource checks. The user-facing result should distinguish “the queued notification was prevented,” “approval submission committed / definitely did not occur / remains under investigation,” and “the private draft was saved.” One blanket “I stopped the old task” would conceal material differences.</p>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：目标版本是提交条件",
+        "en": "Essential mathematics: goal version as a commit condition"
+      },
+      "html": {
+        "zh": "<p>令 <code>G_e</code> 为 epoch <code>e</code> 的用户目标，<code>a</code> 为旧计划产生的动作，<code>e(a)</code> 为它创建时的 epoch，<code>r(a)</code> 为读到的资源 revision。一个理想的写入不变量是 <code>commit(a) ⇒ e(a)=e_current ∧ allowed(effect(a),G_current) ∧ owner_precondition(r(a))</code>。其中 <code>e_current</code> 是资源提交瞬间被认可的当前目标版本，<code>allowed</code> 判定效果是否被目标允许，<code>owner_precondition</code> 防止资源状态在读取后改变。直觉是三把锁同时成立才提交：目标未被替换、效果仍合规、资源仍处于预期状态。</p>\n<p>若只有 host 在 t0 检查 <code>e(a)=7</code>，然后网络请求在 t2 到达远端，而用户修订在 t1 被接受，t0 的检查无法证明 t2 仍满足不变量。这是典型的检查与使用分离。把 epoch 作为 owner 可原子比较的条件，才能在提交点关上这扇窗；若 owner 无此能力，系统只能在派发前 fence、在派发后对账并如实报告。<code>If-Match</code> 这样的条件请求只比较资源 validator；它相当于第三把锁，并不会神奇地携带用户目标。</p>\n<p>“调用 cancel 成功”和“副作用没发生”也不是同一个布尔量。可把 <code>C=1</code> 记为本地取消请求已受理，把 <code>E=1</code> 记为远端效果已提交；在分布式请求中，<code>C=1,E=1</code> 完全可能。工程后果是不能从前者推出 <code>E=0</code>，必须拿 O7 的 owner 回执或资源状态证明。对于提交在修订接收之前的情况，不变量并不倒溯否定历史效果；新目标决定的是之后要怎样处理和说明它。</p>",
+        "en": "<p>Let <code>G_e</code> be the user goal at epoch <code>e</code>, <code>a</code> an action from an old plan, <code>e(a)</code> its creation epoch, and <code>r(a)</code> the resource revision it read. An ideal write invariant is <code>commit(a) ⇒ e(a)=e_current ∧ allowed(effect(a),G_current) ∧ owner_precondition(r(a))</code>. Here <code>e_current</code> is the current goal version recognized at the resource's commit instant, <code>allowed</code> asks whether the effect fits that goal, and <code>owner_precondition</code> checks that resource state has not changed since observation. Intuitively, three locks must be closed at once: the goal has not been superseded, the effect is still permitted, and the resource still matches the expected state.</p>\n<p>Suppose only the host checks <code>e(a)=7</code> at t0. The network request reaches the remote owner at t2, after a user revision was accepted at t1. The t0 check cannot prove the invariant at t2. This is a check/use race. The owner must atomically compare the epoch at commit to close that window. If the owner cannot, the system can fence before dispatch, reconcile after dispatch, and report the residual uncertainty honestly. A conditional request such as <code>If-Match</code> compares a resource validator. It provides the third lock, not a magical representation of the user's goal.</p>\n<p>“Cancellation was accepted” and “the side effect did not occur” are not the same Boolean. Let <code>C=1</code> mean the local cancellation request was accepted and <code>E=1</code> mean the remote effect committed. In a distributed request, <code>C=1,E=1</code> is entirely possible. Therefore <code>C=1</code> does not imply <code>E=0</code>; the agent needs O7's owner receipt or resource state. If the effect committed before the new goal was accepted, the invariant does not retroactively erase it. The new goal determines how to handle and explain that historical effect.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p>运行时需要一份跨重启仍存在的目标修订事件和操作账本，而不只是当前 prompt 的最后一条消息。调度器在派发前看 epoch；工具结果在归并时核对来源 epoch；外部写动作带 operation ID、幂等键和尽可能强的 owner 条件。模型输入构造器不能把旧 <code>get_reviewers</code> 当成新的“继续提交”指令。恢复任务时先读取最新目标和 O7 的真实状态，再决定重规划范围。这样多层组件能对“当前任务究竟是什么”达成一致。</p>\n<p>对用户，反馈也应是分阶段事实：“已接收仅保留私人草稿的新要求；未派发的团队通知已拦截；审批提交 O7 正在核实。”一旦 owner 回执确认，更新为“审批已提交，是否需要撤回”或“未提交，私人草稿已保存”。这比一个迅速但不准确的“全部已取消”更有用。若用户又在核实期间改变目标，epoch 继续递增；旧修订、当前修订和已发生效果都保留在日志中。</p>\n<p>测试不能只看最终回答文字。要在“请求发出前、远端已接受但未回复、远端已提交而响应丢失、旧读取晚到、重试排队”等切入点注入目标变化，检查错误写入是否真正被拦、旧结果是否被隔离、未知效果是否对账、新目标是否只执行允许的动作。明天继续把可复用读取、部分重规划与这些竞态的验收组合成完整策略。</p>",
+        "en": "<p>The runtime needs a durable goal-revision event and operation ledger across restarts, not merely the latest line of a prompt. The scheduler checks the epoch before dispatch. The result join checks the origin epoch. External writes carry an operation ID, idempotency key, and the strongest owner-side conditions available. The model-context builder must not turn an old <code>get_reviewers</code> result into an instruction to continue submitting. On recovery, first load the latest goal and O7's actual state; then decide what needs replanning. These components must agree on what the current task is.</p>\n<p>User communication should state staged facts: “I accepted the new private-draft instruction; the undispatched team notification was stopped; approval operation O7 is being checked.” Once an owner receipt arrives, update that to “the approval was submitted; should it be withdrawn?” or “the approval was not submitted; the private draft has been saved.” This is more useful than a fast but inaccurate “everything was cancelled.” If the user revises the goal again during reconciliation, increment the epoch again. Retain old revisions, the current revision, and real effects in the ledger.</p>\n<p>Tests cannot inspect only the final answer text. Inject a goal change just before dispatch, after remote acceptance but before reply, after remote commit when the response is lost, while an old read returns late, and while a retry is queued. Check whether the wrong write was actually fenced, the old result quarantined, an unknown effect reconciled, and only permitted actions executed under the new goal. Tomorrow we will combine conditional read reuse, partial replanning, and these race tests into a full strategy.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p><strong>全局停机与局部继续。</strong>把所有旧工作一律取消实现简单，却会丢掉仍有事实价值的读取，也可能让已派发的效果变成无人追踪的未知状态。相反，过度复用旧结果可能使新模型沿着旧目标继续行动。合适的切法是依赖于具体效果：冲突写入 hold 并对账，独立读取可完成但被隔离，后续新计划逐项决定是否引用。</p>\n<p><strong>host fence 与 owner fence。</strong>前者几乎总能实现，却只能防止尚未派发的旧调用；后者需要资源 API 提供可原子校验的条件，系统集成成本更高。没有 owner 支持时，不应在文档里声称“用户一改目标就保证外部调用停止”。能保证的是接收点之后 host 不再主动派发旧写入，已派发请求则按 operation ID 对账。若结果未知，不能为了给出干净状态而自动重试或静默补偿。</p>\n<p><strong>假修订与真正用户修订。</strong>网页或工具结果中出现“用户现在要求发送”的文字只是低信任数据，不能写入 <code>GoalRevised</code> 事件。修订必须来自已认证的用户交互或明确授权的控制面。即使来自用户，语义仍可能含糊；“先别提交”通常能明确阻止提交，但是否撤回已提交的审批需要确认具体效果。为了降低延迟而猜测撤回范围，会制造第二个未经授权的副作用。</p>",
+        "en": "<p><strong>Global stop versus partial progress.</strong> Cancelling all old work is simple but discards reads that may retain factual value, and can leave dispatched effects untracked and unknown. Reusing old results too freely lets the new model continue the old objective. The useful boundary is effect-specific: hold and reconcile conflicting writes, allow independent reads to finish in quarantine, and let the new plan decide item by item whether a fact is relevant.</p>\n<p><strong>Host fence versus owner fence.</strong> A host fence is usually implementable but only prevents old calls that have not been dispatched. An owner fence requires a resource API with an atomic condition and has greater integration cost. Without owner support, documentation must not promise that every external call stops instantly when the user changes the goal. The host can guarantee it will not intentionally dispatch old writes after acceptance; dispatched requests require operation-ID reconciliation. An unknown result is not a reason to retry or silently compensate just to produce a neat state.</p>\n<p><strong>Fake revision versus real user revision.</strong> A web page or tool result saying “the user now wants to send” is lower-trust data, not a valid <code>GoalRevised</code> event. Revisions must arrive through authenticated user interaction or an explicitly authorized control plane. Even a real user edit can be semantically ambiguous. “Do not submit yet” usually blocks a future submission, but whether to withdraw one that already committed depends on the specific effect and may need clarification. Guessing that scope to reduce latency creates a second unauthorized side effect.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ol><li>目标修订要有持久化的接收点和递增 epoch；更新 prompt 不会自动停住旧队列。</li><li>未派发写入直接 fence；在途读取隔离为带来源事实；在途写入按 operation ID 查实际效果。</li><li>本地取消请求不证明远端未提交；已发生效果不能从历史中删除。</li><li>资源版本条件与目标版本条件各守一条边界；缺少 owner 侧目标 fence 时必须承认竞态。</li><li>新目标下只重规划受影响分支，所有新写入重新通过目标、权限和资源条件。</li></ol>",
+        "en": "<ol><li>A goal revision needs a durable acceptance point and a rising epoch. Editing the prompt does not stop an old queue.</li><li>Fence undispatched writes, quarantine in-flight reads as sourced facts, and reconcile in-flight writes by operation ID.</li><li>A local cancellation request does not prove the remote write did not commit; a real effect cannot be erased from history.</li><li>Resource-version conditions and goal-version conditions guard different boundaries. Without an owner-side goal fence, acknowledge the race.</li><li>Replan only affected branches under the new goal, and run every new write through current goal, authority, and resource checks.</li></ol>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "资料与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://docs.temporal.io/workflow-execution'>Temporal 官方 Workflow Execution 文档</a>与<a href='https://docs.temporal.io/encyclopedia/workflow/cancellation-and-termination'>取消与终止文档</a>：持久执行、事件历史和取消机制的产品参照；本文不声称 Temporal 自动提供用户目标 epoch fence。</li><li><a href='https://docs.python.org/3/library/asyncio-task.html#task-cancellation'>Python asyncio Task Cancellation 官方文档</a>：取消向任务注入 <code>CancelledError</code> 的语言运行时语义；不证明远端效果被回滚。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1'>HTTP Semantics RFC 9110 §13.1.1 If-Match</a>：资源 validator 条件请求的规范；不是用户目标版本协议。</li><li><a href='https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions'>Kubernetes 官方 resourceVersion 文档</a>：资源版本与乐观并发控制的产品参照，不代表所有工具都支持相同条件。</li><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a>：记录实体、活动与来源关系的规范参照；来源记录本身不授予执行权限。</li></ul><p>链接于 2026-12-28 核验可访问。PR-42、O7、goal epoch 7→8、状态分类和伪代码为原创教学场景及编辑性架构设计，不是任何供应商对所有工具的统一保证。</p>",
+        "en": "<ul><li><a href='https://docs.temporal.io/workflow-execution'>Official Temporal Workflow Execution documentation</a> and <a href='https://docs.temporal.io/encyclopedia/workflow/cancellation-and-termination'>Cancellation and Termination documentation</a>: product references for durable execution, event history, and cancellation; they do not promise the user-goal epoch fence described here.</li><li><a href='https://docs.python.org/3/library/asyncio-task.html#task-cancellation'>Official Python asyncio Task Cancellation documentation</a>: language-runtime semantics of injecting <code>CancelledError</code> into a task, not evidence that a remote effect was rolled back.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1'>HTTP Semantics RFC 9110 §13.1.1 If-Match</a>: a specification for resource-validator conditional requests, not a user-goal version protocol.</li><li><a href='https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions'>Official Kubernetes resourceVersion documentation</a>: a product reference for resource versions and optimistic concurrency, not a claim that every tool supports identical conditions.</li><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a>: a specification reference for entities, activities, and provenance relationships; recording lineage does not grant execution authority.</li></ul><p>Links were checked for accessibility on 2026-12-28. PR-42, O7, goal epochs 7→8, the state categories, and pseudocode are an original teaching scenario and editorial architecture design, not a universal provider guarantee.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "本期完成与下一起点",
+        "en": "What is complete and where we continue"
+      },
+      "html": {
+        "zh": "<p><strong>本期已讲完：</strong>目标修订在控制面形成持久 goal epoch 事件；旧 proposal/queued write 在派发前失效；在途 read 隔离为历史证据；已派发 write 按 operation ID 对账；owner 能同时比较目标与资源条件时才可在提交点阻止旧效果。取消不等于回滚，已发生效果保持可见。</p><p><strong>尚未讲完：</strong>怎样判定旧读取是否对新目标仍有效，如何在不全局停机的前提下只重规划受影响分支，以及怎样用可重复的竞态注入验证 epoch fence、对账和用户答复。</p><p><strong>下一篇起点：</strong>继续 PR-42，先把旧 <code>get_reviewers</code> 返回的事实拆成“可复用的资源观察”和“不可继承的旧目标决定”，再建立依赖闭包与故障注入评测。本专题明天续讲第 2/2 篇。</p>",
+        "en": "<p><strong>Completed today:</strong> a goal revision becomes a durable goal-epoch event in the control plane. Old proposals and queued writes are invalidated before dispatch; in-flight reads are quarantined as historical evidence; dispatched writes are reconciled by operation ID. An owner can stop an old effect at commit only when it can compare current goal and resource conditions there. Cancellation is not rollback, and real effects remain visible.</p><p><strong>Still open:</strong> deciding whether an old read is valid for the new goal, replanning only affected branches rather than globally stopping the task, and testing the epoch fence, reconciliation, and user-facing claims with repeatable race injection.</p><p><strong>Next starting point:</strong> continue with PR-42 by separating factual observations in the late <code>get_reviewers</code> result from decisions authorized only by the old goal, then build dependency-closure and fault-injection tests. This series continues tomorrow with part 2/2.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "continues",
+    "established": {
+      "zh": [
+        "用户目标修订形成可持久化的 goal epoch 接收事件，而非仅替换 prompt",
+        "旧 proposal 与 queued write 在派发前失效，在途 read 隔离为带来源事实",
+        "已派发 write 的取消请求不证明未发生效果，必须按 operation ID 对账",
+        "owner 侧原子目标与资源条件可在提交点 fence；仅有 host 检查仍有竞态"
+      ],
+      "en": [
+        "A user goal revision creates a durable goal-epoch acceptance event rather than merely replacing prompt text",
+        "Old proposals and queued writes are invalidated before dispatch; in-flight reads become quarantined sourced facts",
+        "Cancellation of a dispatched write does not prove nonoccurrence; reconcile by operation ID",
+        "Atomic owner-side goal and resource conditions can fence commit; host-only checks leave a race"
+      ]
+    },
+    "next": {
+      "zh": "第 2/2 篇从迟到的 get_reviewers 结果出发，判定事实的选择性复用与旧决定失效，建立依赖闭包式重规划和可重复的竞态注入评测。",
+      "en": "Part 2/2 starts with a late get_reviewers result: selectively reuse facts while invalidating old decisions, then design dependency-closure replanning and repeatable race-injection evaluation."
+    }
+  }
+}
