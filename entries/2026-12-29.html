@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>旧 Tool 结果晚到了：事实能复用，决定却必须作废？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">目标修订屏障内核 · 第 2/2 篇</p>
+      <h1>旧 Tool 结果晚到了：事实能复用，决定却必须作废？</h1>
+      <p class="dek">从迟到的 get_reviewers 结果出发，建立事实复用判据、目标依赖闭包和局部重规划；用可控竞态注入验证旧写入不会在新目标下复活。</p>
+      <div class="issue-meta"><span>2026-12-29</span><span>约 19 分钟</span><span>Agent runtime / Goal revision / Provenance / Dependency graph / Evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>昨天的 PR-42 任务在 goal epoch 7 要求“补齐 UI 变更并提交审批”，在 epoch 8 改为“先别提交，只保留私人草稿”。运行时已丢弃旧候选与未派发写入，已派发的 O7 审批提交仍在按 operation ID 对账。现在 <code>get_reviewers(PR-42)</code> 的读取结果晚到：<code>reviewers=[A,B]</code>、资源版本 <code>r42</code>，还附了一句“建议通知 A 和 B”。把整段结果扔掉，可能浪费真实的资源观察；把整段喂给新模型，又可能让旧审批路线复活。</p>
+<p>关键是把一个 tool result 拆成不同性质的对象。审阅人名单是来自某个资源版本的事实主张，可能在特定时间和作用域内有效；“应通知他们”是依赖旧目标的行动建议，不是事实，更不是用户批准。即使名单仍真，新目标只要私人草稿，名单也可能完全不需要。<strong>事实仍可能有用，不表示由它推出的旧决定仍获许可。</strong></p>
+<p>今天完成专题的后半段：用来源、范围、版本、用途和依赖来判断旧事实是否可进入新目标；从目标变更节点计算受影响的计划闭包，只重做必要的未提交工作；最后用可重复的竞态注入检验“旧结果晚到”“旧效果未知”“用户再次改口”等场景。目标不是保存最多信息，而是保存可追溯的事实、阻止旧授权复活，同时避免无谓地重做独立工作。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>承接第 1 篇：屏障之后还要做什么</h2></header>
+        <div class="section-copy"><p>第 1 篇已经建立四个边界：用户修订形成持久的 goal epoch 事件；旧候选与排队写入在派发前失效；在途读取先隔离为带来源的证据；已派发写入的取消不证明未生效，必须按 operation ID 对账。屏障解决“旧工作不能顺势继续”，但尚未回答“哪些已有观察能帮助新工作”。若答案永远是“全部重查”，系统安全却可能慢、贵，且读越多越容易再撞上状态变化；若答案永远是“继续用”，就把旧目标的含义偷渡进了新决定。</p>
+<p>历史文章已分别讨论过上下文压缩时证据的来源闭包、复制副本的 revision 顺序，以及模型/政策升级后的恢复。本文的特定问题是<strong>同一个任务的用户目标发生在线修订</strong>：读取结果可能仍是有效资源事实，但以它为前提的“选择收件人”“提交审批”推断依赖一个已失效的目标。我们不重讲一般检索或缓存失效，而把 goal predicate 作为依赖图的一等节点，追踪修订如何传到方案、队列和真实效果。</p>
+<p>为此，运行时需要两个账本。<em>证据账本</em>保存源系统、查询、对象/租户范围、资源版本、观察时点和信任级别；<em>决定账本</em>保存 goal epoch、所用证据 ID、计划节点、批准和执行状态。二者可以关联，却不能合并成一段“模型记得的上下文”。证据可被重新审查；旧决定的授权不会随证据自动迁移。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：拆结果、算闭包、重规划</h2></header>
+        <div class="section-copy"><p><strong>第一步：把迟到结果解析成带类型的主张。</strong>对 <code>get_reviewers</code>，保存 <code>F1=(PR-42, reviewers=[A,B], revision=r42, originEpoch=7)</code>；把“建议通知”另存为 <code>S1=(suggested_action, notify, source=tool_text)</code>。F1 的内容也可能不准，需依赖源系统语义检查；但至少它声称的是资源数据。S1 则永远不能自己生成 <code>GoalRevised</code>、批准或发送权限。若响应是自由文本，提取器要留下原文、字段位置和解析置信问题，而非把模型抽取结果升级成权威事实。</p>
+<p><strong>第二步：按新动作检查复用条件，而非给结果贴一个全局“新鲜”。</strong>若 epoch 8 只需保存私人草稿，审阅人列表不属于所需事实集，最好的处理是留在受控证据账本、不进入新 prompt。若用户后来要求“给 A 看草稿”，则需先验证 F1 指向同一 PR、同一租户和可比较的 revision，源系统仍有足够时效保证，数据用途允许向 A 共享，当前权限与收件范围仍获批准。旧 epoch 并不自动使资源事实为假；同理，旧事实的真实性也不能证明当前分享被授权。对下一动作要求“最新审阅人”时，r42 只是一条历史观察，通常必须向 owner 重读或做条件检查。</p>
+<p><strong>第三步：显式计算目标变化的依赖闭包。</strong>把 <code>G7.submit_allowed</code>、<code>F1.reviewers</code>、<code>D7.choose_recipients</code>、<code>P7.submit</code> 和 O7 画成有向边：决策 D7 依赖 G7 与 F1，计划 P7 依赖 D7，O7 是已派发效果。修订为 G8 后，从被替换的 G7 条件沿边找所有未提交后继：D7、P7 和排队通知都失效；F1 不是从 G7 推出的资源事实，故可保留为待复用的证据。O7 不能“失效后消失”，它转为效果对账节点。若 UI 变更文本 F2 来自用户且与提交目标无关，私人草稿可复用 F2，避免重读同一文件。</p>
+<p><strong>第四步：仅重建需要的分支。</strong>新计划要保存私人草稿，先用 G8 和 F2 形成 <code>P8.save_private_draft</code>；不需要 F1 的审阅人列表。若 O7 状态尚未知，只有与已提交审批冲突的分支需要 hold；与它无关的只读格式检查可继续。若 O7 最终已提交，必须把事实反馈给用户，是否撤回审批另走新授权；若 O7 明确未发生，则继续 P8。模型不应拿旧 plan ID 改个名称就当作新计划：新计划须记录 goal epoch、所依赖的事实 ID 和当前效果许可。</p>
+<p><strong>第五步：在模型上下文装配处执行复用门。</strong>即使证据账本保存 F1，也不表示每轮都把它塞进 prompt。上下文构造器按 P8 的 required facts 提取，给每条事实附来源、版本和限制；不给 S1 的建议以 system/developer 权威。这样过时的“通知 A 和 B”不会因为靠近模型输入末尾而重新影响动作分布。若依赖图缺失、工具输出无法可靠区分事实与建议，保守做法是抛弃该派生计划并重新读取权威来源，而不是猜测依赖不存在。</p>
+<pre><code>on_late_result(result):
+  facts, suggestions = parse_with_provenance(result)
+  evidence_ledger.store(facts, suggestions, origin_epoch=result.goal_epoch)
+  changed = superseded_goal_predicates(current_goal)
+  invalid = descendants(changed, decision_graph) &amp; uncommitted_nodes
+  decision_ledger.invalidate(invalid)
+  for required_fact in new_plan.required_facts:
+    if reuse_ok(required_fact, current_goal, next_action, owner_revision):
+      new_context.add(required_fact.with_provenance())
+    else: schedule_authoritative_read(required_fact)
+  reconcile_dispatched_effects_before_conflicting_commit()</code></pre>
+<p>这条路径把“旧结果还能回来吗”拆成三问：能否存入历史？能否作为新动作的事实输入？能否继承旧决定的执行资格？前两问有条件地可以；第三问不可以。图示按顺序画出从目标修订、结果入账、闭包失效、事实复用门到新条件提交；若 O7 效果未知，先对账冲突分支。</p>
+<figure class="diagram"><svg viewBox="0 0 890 205" role="img" aria-labelledby="title-zh"><title id="title-zh">目标修订后事实复用与计划失效的完整路径</title><defs><marker id="arrow-zh" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#ca5035"/></marker></defs><rect x="20" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="95" y="71" text-anchor="middle" font-size="16" fill="#24352d">目标修订</text><text x="95" y="95" text-anchor="middle" font-size="15" fill="#24352d">v7 → v8</text><rect x="190" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="265" y="71" text-anchor="middle" font-size="16" fill="#24352d">旧结果入账</text><text x="265" y="95" text-anchor="middle" font-size="15" fill="#24352d">保留来源</text><rect x="360" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="435" y="71" text-anchor="middle" font-size="16" fill="#24352d">依赖闭包</text><text x="435" y="95" text-anchor="middle" font-size="15" fill="#24352d">废弃旧决定</text><rect x="530" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="605" y="71" text-anchor="middle" font-size="16" fill="#24352d">事实复用门</text><text x="605" y="95" text-anchor="middle" font-size="15" fill="#24352d">范围·时效·用途</text><rect x="700" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="775" y="71" text-anchor="middle" font-size="16" fill="#24352d">新计划</text><text x="775" y="95" text-anchor="middle" font-size="15" fill="#24352d">条件提交</text><path d="M170 79 H188" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-zh)"/><path d="M340 79 H358" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-zh)"/><path d="M510 79 H528" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-zh)"/><path d="M680 79 H698" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-zh)"/><path d="M690 119 V158 H480" fill="none" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-zh)"/><text x="455" y="181" text-anchor="middle" font-size="15" fill="#24352d">O7 未知效果 → 先对账</text></svg><figcaption>原创示意：旧读取先入证据账本；目标变化向下游传播使旧决定失效。只有经过新目标复用门的事实能进入新计划，真实效果仍由资源方条件提交。</figcaption></figure></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：失效闭包与复用谓词</h2></header>
+        <div class="section-copy"><p>令有向图 <code>D=(V,E)</code> 包含目标谓词、事实、决定、计划和效果节点。边 <code>u→v</code> 表示 v 的成立或执行资格依赖 u。目标修订改变的节点集合为 <code>ΔG</code>，资源或政策同时改变可加入 <code>ΔR</code>、<code>ΔP</code>。需要重算的未提交节点可写成 <code>I=Desc⁺(ΔG∪ΔR∪ΔP)∩U</code>：<code>Desc⁺</code> 是沿依赖边可到达的后继及起点，<code>U</code> 是尚未提交的节点。直觉是只让变更沿实际依赖传播。已提交效果不在 U 中，不能“重算抹除”，但其状态必须在效果账本对账并影响新计划。</p>
+<p>对一条旧事实 f 和新动作 a，复用门可写为 <code>Reuse(f,a,G8)=Identity∧Source∧Revision∧Purpose∧Need</code>。<code>Identity</code> 核对对象和租户；<code>Source</code> 核对权威来源与解析可信度；<code>Revision</code> 判断读到的版本是否足以支持 a 的时效要求；<code>Purpose</code> 判断新目标的数据用途是否允许；<code>Need</code> 判断 a 是否真的需要 f。五项中任何一项不成立，f 不进入这次新决定。这个谓词不是“所有旧事实永久有效”的判据，动作 a 换成发送、删除或只读摘要时，所需时效和用途也会换。</p>
+<p>上述闭包的前提是依赖边没有漏。LLM 可能在自然语言里隐含“我选 A 因为他在名单里”，却没写入结构化边。若边缺失，<code>Desc⁺</code> 会低估失效范围，局部重规划就不安全。工程规则应是：缺少可审计依赖的旧派生决定一律重建；可留存的仅是带来源的原始事实，然后在新目标下重新评估。图算法能减少工作，不能凭空发现模型未申明的前提。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响：验证切换边界</h2></header>
+        <div class="section-copy"><p>把竞态测试设计为可控制的事件日程，而不是反复跑一次正常 happy path。固定用户消息与资源初态，改变四个事件的顺序：goal 8 接收、F1 读取返回、O7 owner 提交、O7 回执到达。最关键的六类轨迹是：① F1 在修订后才返回，不能重启提交；② F1 在修订前已入账，新计划只抽取必要的 F2；③ O7 在修订前已提交，真实效果必须被保留并报告；④ 有 owner fence 时修订先发生，旧 O7 必须被拒绝；⑤ 无 owner fence 且回执丢失，状态保持 unknown 并仅 hold 冲突分支；⑥ epoch 8 重规划中用户再次改为 epoch 9，旧 P8 同样失效。</p>
+<p>每条轨迹都验收资源后置条件、队列派发记录、证据/决定账本和用户答复。指标不能只写“任务成功率”：至少计量旧 epoch 写动作在新 epoch 后被派发或提交的次数、错误复用旧事实的次数、可复用事实被不必要重读的比例、未知效果对账耗时、误挡独立分支的比例，以及最终新目标完成率。真实系统若不能控制远端调度，也要用可配置的 fake owner 或 shadow 运行注入延迟、丢回执和版本冲突，再将线上观察与模拟的边界逐项比较。</p>
+<p>上线接口也要让人看到准确状态。Agent 可立即确认“已接收私人草稿目标、未派发通知已拦截”，却不应在 O7 仍 unknown 时说“审批肯定没提交”。新目标的完成通知应列出已复用的事实、重新核验的事实、真实副作用与仍未决项。这不是增加冗长免责文本，而是让用户知道系统到底已做到哪一步，以及哪些旧效果可能需要处理。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p><strong>精确复用有成本。</strong>维护字段级来源和依赖图，会增加存储、开发与上下文装配复杂度；但对长任务，它避免每次改目标都从头运行。简单系统可以采取保守规则：旧原始事实需重验，旧派生决定全废弃。这更慢，却比把旧计划当新计划安全。不能为了优化延迟而让模型自己宣布某个旧事实“应该没变”，尤其当下一步会发送、公开或删除数据。</p>
+<p><strong>版本相同不等于用途获准。</strong>F1 的 r42 可能仍是最新 revision，但用户现在只要私人草稿，读取审阅人名单并不代表可以把名单加入草稿，更不代表可以通知他们。反过来，goal epoch 变化也不使一个固定的 UI 变更事实自动失真。把版本、用途和当前目标分别检查，才能避免“全部失效”和“全部复用”两种极端。</p>
+<p><strong>局部重规划依赖图完整性。</strong>如果一个工具偷偷把“审阅人名单”写进另一个字段、模型的推理隐藏了依赖，或者异步 worker 忘了打 epoch 标签，闭包会漏节点。应在缺失标签时默认 hold 相关写动作，并记录可追查原因。图中已提交 O7 永远不属于可回滚的未提交节点；它是否需要补救由新目标与资源许可决定，不能作为“缓存失效”处理。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>迟到的 Tool 结果先拆成带来源的事实与工具建议；后者不得获得用户授权。</li><li>事实是否复用取决于新动作的对象范围、来源、版本、用途和实际需要，不取决于“它来自旧 epoch”这一项。</li><li>目标变化沿显式依赖边使未提交决定与计划失效；已提交效果保留并对账。</li><li>依赖边不完整时重建派生决定，只保留可验证的原始事实。</li><li>用可控事件顺序测旧写入复活、错误复用、过度重读、对账耗时和新目标完成。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a>：实体、活动与来源关系的规范参照；来源记录不自动证明事实仍新鲜或用途获准。</li><li><a href='https://docs.temporal.io/encyclopedia/event-history'>Temporal 官方 Event History 文档</a>：持久事件顺序的产品参照；本文的 goal/decision/effect 双账本为编辑性设计。</li><li><a href='https://docs.temporal.io/develop/typescript/best-practices/testing-suite'>Temporal 官方 Testing Suite 文档</a>：可控 workflow 测试的产品参照；本文的事件日程和指标不声称由该工具直接提供。</li><li><a href='https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions'>Kubernetes 官方 resourceVersion 文档</a>：资源版本与并发控制的产品参照；不同 API 的 revision 不能无条件比较。</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1'>HTTP Semantics RFC 9110 §13.1.1 If-Match</a>：资源条件请求的规范参照，不代替目标用途和权限判断。</li></ul><p>链接于 2026-12-29 核验可访问。PR-42、F1/F2、G7/G8、O7、图示、复用谓词与测试矩阵均为原创教学及编辑性架构分析；不声称 cited 系统原生实现这些 Agent 边界。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>专题收束与下一篇起点</h2></header>
+        <div class="section-copy"><p><strong>本期已讲完：</strong>迟到结果拆成原始事实与工具建议；事实在新动作下经过对象、来源、版本、用途和必要性复用门；goal predicate 改变沿依赖图只使未提交决定和计划失效；受影响分支局部重规划，已提交/未知 O7 继续对账；以受控事件顺序验收竞态。</p><p><strong>跨两篇结论：</strong>第 1 篇建立持久 goal epoch、派发前 fence、在途读取隔离与已派发写入对账。第 2 篇把隔离后的结果选择性地变为新目标事实，明确旧决定永不自动继承授权。目标切换不是清空全部记忆，也不是继续旧计划；它是对事实、决定与效果各自执行不同操作。</p><p><strong>尚未讲完与下一起点：</strong>本专题的目标修订屏障、选择性复用和评估路径已完成。下一篇转向新主题：当 Agent 为一个目标采取“补救/撤回”动作时，怎样区分用户真正授权的补偿与模型想当然的“自动撤销”，尤其当原效果不可逆或只部分成功。本专题明天不续讲。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Goal Revision Barrier Internals · Part 2 of 2</p>
+      <h1>A Tool Result Arrived Late. Can Its Facts Survive While Its Decision Expires?</h1>
+      <p class="dek">Start with a late get_reviewers result. Define fact-reuse criteria, goal dependency closure, and partial replanning, then test that old writes cannot revive under a new goal.</p>
+      <div class="issue-meta"><span>2026-12-29</span><span>19 min read</span><span>Agent runtime / Goal revision / Provenance / Dependency graph / Evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>Yesterday's PR-42 task required “add the UI change and submit for approval” under goal epoch 7. At epoch 8 the user changed it to “do not submit yet; keep a private draft.” The runtime has discarded old proposals and undispatched writes. A dispatched approval operation O7 is still being reconciled by operation ID. Now a late <code>get_reviewers(PR-42)</code> response arrives: <code>reviewers=[A,B]</code>, resource revision <code>r42</code>, and the text “we recommend notifying A and B.” Dropping the whole response may waste a real resource observation. Feeding it whole into the new model context may revive the old approval route.</p>
+<p>The result contains different kinds of objects. The reviewer list is a factual claim from a resource at a particular revision; it may remain valid for a limited scope and time. “Notify them” is an action recommendation dependent on the old goal. It is neither a fact nor user approval. Even if the list is still true, the new private-draft goal may not need it at all. <strong>A surviving fact does not carry forward the authorization of the decision once derived from it.</strong></p>
+<p>Today completes the second half of the series. Use provenance, scope, revision, purpose, and dependencies to decide whether an old fact may enter a new goal. Compute the affected plan closure from changed goal nodes, redoing only necessary uncommitted work. Then inject repeatable races to test late results, unknown old effects, and a second user revision. The aim is not to retain the maximum amount of context. It is to retain traceable facts, prevent old authority from reviving, and avoid needlessly repeating independent work.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Connection: what follows the epoch barrier</h2></header>
+        <div class="section-copy"><p>Part 1 established four boundaries: a user revision creates a durable goal-epoch event; old proposals and queued writes are invalidated before dispatch; in-flight reads first enter quarantine with provenance; and cancellation of a dispatched write does not prove nonoccurrence, so it must be reconciled by operation ID. The barrier prevents old work from continuing by momentum. It does not yet tell us which observations can help the new work. “Reread everything” can be safe but slow and expensive, while additional reads create new opportunities for state to change. “Reuse everything” imports old-goal assumptions into a new decision.</p>
+<p>Previous issues separately covered provenance closure during context compression, revision ordering across replicas, and resuming after model or policy upgrades. This issue has a narrower question: <strong>the user edits the goal while the same task is live</strong>. A read may still describe the resource correctly, while the inference “choose recipients and submit approval” depends on a superseded goal. We will not repeat generic retrieval or cache invalidation. Instead, make goal predicates first-class nodes in a dependency graph and trace how a revision propagates through plans, queues, and effects.</p>
+<p>The runtime therefore needs two ledgers. An <em>evidence ledger</em> stores the source system, query, object and tenant scope, resource revision, observation time, and trust level. A <em>decision ledger</em> stores the goal epoch, evidence IDs used, plan nodes, approvals, and execution state. The ledgers link, but must not be collapsed into “what the model remembers.” Evidence can be reexamined; an old decision's authority does not travel with it.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: split the result, close dependencies, replan</h2></header>
+        <div class="section-copy"><p><strong>Step 1: parse the late result into typed claims.</strong> For <code>get_reviewers</code>, store <code>F1=(PR-42, reviewers=[A,B], revision=r42, originEpoch=7)</code>. Store “recommend notifying” separately as <code>S1=(suggested_action, notify, source=tool_text)</code>. F1 itself could be inaccurate and still needs checks against source semantics, but at least it purports to describe resource data. S1 can never create a <code>GoalRevised</code> event, grant approval, or authorize sending. For free-text responses, an extractor should preserve the original text, field location, and extraction uncertainty rather than promoting a model-parsed field to an authoritative fact.</p>
+<p><strong>Step 2: test reuse against the next action, not a global “fresh” label.</strong> If epoch 8 only saves a private draft, reviewer names are outside the required fact set. Keep them in a controlled evidence ledger and omit them from the new prompt. If the user later asks to share the draft with A, first establish that F1 refers to the same PR and tenant, has a comparable revision, remains fresh enough under the source's guarantees, and may be used for that sharing purpose. Current authority and recipient scope still need approval. The old epoch does not make a resource fact automatically false; conversely, a true old fact does not authorize sharing now. If the next action requires the <em>current</em> reviewer roster, r42 is merely a past observation, so an owner read or conditional check is usually necessary.</p>
+<p><strong>Step 3: explicitly compute the closure of changed goal dependencies.</strong> Draw directed edges among <code>G7.submit_allowed</code>, <code>F1.reviewers</code>, <code>D7.choose_recipients</code>, <code>P7.submit</code>, and O7. Decision D7 depends on G7 and F1. Plan P7 depends on D7. O7 is a dispatched effect. After revision to G8, traverse descendants of the superseded G7 predicate among uncommitted nodes. D7, P7, and the queued notification become invalid. F1 was not derived from G7; it can remain as evidence awaiting a reuse check. O7 does not disappear when a plan becomes invalid; it becomes an effect-reconciliation node. A separate user-supplied UI-change fact F2, independent of the approval goal, may be reused in the private draft instead of rereading the same file.</p>
+<p><strong>Step 4: rebuild only needed branches.</strong> To save a private draft, combine G8 with F2 into <code>P8.save_private_draft</code>; F1's reviewer roster is not needed. If O7 remains unknown, hold only branches that conflict with an approval that may already have committed. Independent read-only formatting checks can continue. If O7 eventually committed, disclose that fact and seek fresh authority before any withdrawal. If O7 definitely did not occur, proceed with P8. A model cannot relabel an old plan ID and thereby make it new. The rebuilt plan must record the current goal epoch, fact IDs on which it depends, and permitted effects.</p>
+<p><strong>Step 5: enforce the reuse gate at model-context assembly.</strong> Keeping F1 in an evidence ledger does not mean putting it into every prompt. A context builder selects only P8's required facts and attaches source, revision, and limitations. S1's suggestion receives no system or developer authority. The old “notify A and B” text therefore does not regain influence just by appearing near the end of the model input. If the dependency graph is incomplete or a tool result cannot reliably separate fact from recommendation, conservatively discard the derived plan and read the authoritative source again rather than assuming no dependency exists.</p>
+<pre><code>on_late_result(result):
+  facts, suggestions = parse_with_provenance(result)
+  evidence_ledger.store(facts, suggestions, origin_epoch=result.goal_epoch)
+  changed = superseded_goal_predicates(current_goal)
+  invalid = descendants(changed, decision_graph) &amp; uncommitted_nodes
+  decision_ledger.invalidate(invalid)
+  for required_fact in new_plan.required_facts:
+    if reuse_ok(required_fact, current_goal, next_action, owner_revision):
+      new_context.add(required_fact.with_provenance())
+    else: schedule_authoritative_read(required_fact)
+  reconcile_dispatched_effects_before_conflicting_commit()</code></pre>
+<p>This path turns “can the old result come back?” into three questions. May it enter history? May it supply facts for the new action? May it inherit the old decision's authority? The first two can be yes under conditions. The third is no. The diagram follows the revision event, evidence ledger, dependency invalidation, fact reuse gate, and new conditional commit; an unknown O7 effect needs reconciliation before a conflicting branch commits.</p>
+<figure class="diagram"><svg viewBox="0 0 890 205" role="img" aria-labelledby="title-en"><title id="title-en">Full path from goal revision through fact reuse and plan invalidation</title><defs><marker id="arrow-en" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#ca5035"/></marker></defs><rect x="20" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="95" y="71" text-anchor="middle" font-size="16" fill="#24352d">Goal revision</text><text x="95" y="95" text-anchor="middle" font-size="15" fill="#24352d">v7 → v8</text><rect x="190" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="265" y="71" text-anchor="middle" font-size="16" fill="#24352d">Old result ledger</text><text x="265" y="95" text-anchor="middle" font-size="15" fill="#24352d">retain provenance</text><rect x="360" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="435" y="71" text-anchor="middle" font-size="16" fill="#24352d">Dependency closure</text><text x="435" y="95" text-anchor="middle" font-size="15" fill="#24352d">invalidate decisions</text><rect x="530" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="605" y="71" text-anchor="middle" font-size="16" fill="#24352d">Fact reuse gate</text><text x="605" y="95" text-anchor="middle" font-size="15" fill="#24352d">scope·age·purpose</text><rect x="700" y="42" width="150" height="74" rx="4" fill="#f5efe5" stroke="#33433a"/><text x="775" y="71" text-anchor="middle" font-size="16" fill="#24352d">New plan</text><text x="775" y="95" text-anchor="middle" font-size="15" fill="#24352d">conditional commit</text><path d="M170 79 H188" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-en)"/><path d="M340 79 H358" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-en)"/><path d="M510 79 H528" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-en)"/><path d="M680 79 H698" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-en)"/><path d="M690 119 V158 H480" fill="none" stroke="#ca5035" stroke-width="2" marker-end="url(#arrow-en)"/><text x="455" y="181" text-anchor="middle" font-size="15" fill="#24352d">O7 unknown effect → reconcile first</text></svg><figcaption>Original explanatory diagram: a late read enters the evidence ledger. Goal change invalidates downstream decisions. Only facts that pass the new-goal reuse gate enter a new plan; real effects still require owner-conditional commit.</figcaption></figure></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: invalidation closure and reuse predicate</h2></header>
+        <div class="section-copy"><p>Let a directed graph <code>D=(V,E)</code> contain goal predicates, facts, decisions, plans, and effects. Edge <code>u→v</code> means v's truth or execution eligibility depends on u. Let <code>ΔG</code> be the goal predicates changed by revision; concurrent resource or policy changes can add <code>ΔR</code> and <code>ΔP</code>. The uncommitted nodes to recompute are <code>I=Desc⁺(ΔG∪ΔR∪ΔP)∩U</code>. <code>Desc⁺</code> is the set of downstream nodes reachable by dependency edges, including starting nodes, and <code>U</code> is the set of uncommitted nodes. Intuitively, changes propagate only along real dependencies. Committed effects are outside U and cannot be “recomputed away,” but their status must be reconciled in an effect ledger and can influence the new plan.</p>
+<p>For an old fact f and a new action a, define a reuse gate <code>Reuse(f,a,G8)=Identity∧Source∧Revision∧Purpose∧Need</code>. <code>Identity</code> checks the object and tenant. <code>Source</code> checks authoritative origin and extraction reliability. <code>Revision</code> asks whether the observed version satisfies a's freshness requirement. <code>Purpose</code> asks whether the new goal permits using the data in this way. <code>Need</code> asks whether a actually needs f. If any component fails, f does not enter this new decision. This is not a declaration that old facts are permanently valid. A send, delete, and read-only summary can impose very different freshness and purpose requirements.</p>
+<p>The closure assumes dependency edges are complete. An LLM may implicitly think “I chose A because A was on the roster” without recording that edge. Then <code>Desc⁺</code> underestimates the invalidation set and partial replanning becomes unsafe. The engineering fallback is to rebuild old derived decisions whose dependencies are not auditable. Preserve only sourced raw facts, then reevaluate them under the new goal. A graph algorithm can reduce work; it cannot discover premises the model never disclosed.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Agent implications: test the cutover</h2></header>
+        <div class="section-copy"><p>Design race tests as controlled event schedules rather than repeatedly running one happy path. Keep user messages and initial resource state fixed while changing the order of four events: acceptance of goal 8, return of read F1, owner commit of O7, and arrival of O7's receipt. Six traces matter most. (1) F1 returns after revision and must not restart submission. (2) F1 was stored before revision; the new plan extracts only needed F2. (3) O7 committed before revision; the real effect must remain visible and be reported. (4) With an owner fence, revision wins the order and old O7 must be rejected. (5) Without an owner fence and with a lost receipt, the effect remains unknown and only conflicting branches hold. (6) While epoch 8 is replanning, the user revises again to epoch 9, so old P8 must also expire.</p>
+<p>For each trace, assert resource postconditions, queue dispatch records, evidence and decision ledgers, and the user-facing answer. A single “task success rate” hides the mechanism. Count old-epoch writes dispatched or committed after the new epoch, incorrect reuse of old facts, unnecessary rereads of reusable facts, time to reconcile unknown effects, false blocking of independent branches, and final completion under the new goal. When real remote scheduling cannot be controlled, use a configurable fake owner or shadow execution to inject delays, lost receipts, and revision conflicts, then compare production observations against those modeled boundaries.</p>
+<p>The product interface should expose accurate status. An agent can immediately say “the private-draft goal was accepted and the undispatched notification was stopped.” It should not say “approval definitely was not submitted” while O7 remains unknown. Completion under the new goal should identify reused facts, refreshed facts, real side effects, and unresolved items. This is not extra boilerplate; it tells the user what actually happened and which old effects may still require attention.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p><strong>Precise reuse has a cost.</strong> Field-level provenance and dependency graphs increase storage, implementation, and context-assembly work, but they prevent a long task from restarting after every edit. A simpler system may use a conservative policy: revalidate old raw facts and discard all old derived decisions. That is slower but safer than treating an old plan as a new one. Do not optimize latency by letting the model declare that an old fact “probably has not changed,” particularly before sending, publishing, or deleting data.</p>
+<p><strong>Matching versions do not grant a purpose.</strong> F1's r42 might still be the latest resource revision. The user now wants only a private draft; access to the reviewer roster does not imply that it belongs in the draft, much less that those reviewers may be notified. Conversely, a changed goal epoch does not make a fixed UI-change fact automatically false. Check version, purpose, and current goal separately to avoid both “everything expires” and “everything survives.”</p>
+<p><strong>Partial replanning depends on graph completeness.</strong> If a tool hides reviewer names in another field, model reasoning has an unrecorded dependency, or an asynchronous worker forgets to tag its epoch, the closure misses nodes. Missing labels should hold related writes by default and leave a traceable reason. A committed O7 is never an uncommitted node that can be rolled back by invalidation. Whether it needs a corrective action depends on the new goal and resource authority, not on cache maintenance.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>Split a late tool result into sourced facts and tool recommendations; the latter cannot acquire user authority.</li><li>Fact reuse depends on the new action's identity scope, source, revision, purpose, and actual need, not merely on whether the fact came from an old epoch.</li><li>A goal change invalidates uncommitted decisions and plans along explicit dependency edges; committed effects remain and require reconciliation.</li><li>When dependencies are incomplete, rebuild derived decisions and retain only verifiable raw facts.</li><li>Use controlled event order to measure old-write revival, bad reuse, unnecessary rereads, reconciliation delay, and new-goal completion.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a>: a specification reference for entities, activities, and provenance relationships. A provenance record alone does not prove a fact is fresh or a new purpose is allowed.</li><li><a href='https://docs.temporal.io/encyclopedia/event-history'>Official Temporal Event History documentation</a>: a product reference for durable event ordering. The separate goal, decision, and effect ledgers here are editorial design.</li><li><a href='https://docs.temporal.io/develop/typescript/best-practices/testing-suite'>Official Temporal Testing Suite documentation</a>: a product reference for controlled workflow tests; it is not claimed to provide this article's event schedules or metrics directly.</li><li><a href='https://kubernetes.io/docs/reference/using-api/api-concepts/#resource-versions'>Official Kubernetes resourceVersion documentation</a>: a product reference for resource versions and concurrency control. Revisions from unrelated APIs are not automatically comparable.</li><li><a href='https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1'>HTTP Semantics RFC 9110 §13.1.1 If-Match</a>: a specification for resource-conditional requests, not a substitute for goal, purpose, and authority checks.</li></ul><p>Links were checked for accessibility on 2026-12-29. PR-42, F1/F2, G7/G8, O7, the diagram, reuse predicate, and test matrix are original teaching examples and editorial architecture analysis. None of the cited systems is claimed to implement these agent boundaries natively.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>Series synthesis and next starting point</h2></header>
+        <div class="section-copy"><p><strong>Completed today:</strong> a late result is split into raw facts and tool suggestions. Facts pass identity, source, revision, purpose, and need checks under the new action. A changed goal predicate invalidates only downstream uncommitted decisions and plans. Affected branches are replanned; committed or unknown O7 remains under reconciliation. Controlled event schedules verify the races.</p><p><strong>Across both parts:</strong> part 1 established a durable goal epoch, pre-dispatch fencing, read quarantine, and reconciliation of dispatched writes. Part 2 selectively turns quarantined results into facts for the new goal while making clear that old decisions never inherit new authority automatically. A goal change neither deletes all memory nor continues the old plan. It applies different operations to facts, decisions, and effects.</p><p><strong>Still open and next starting point:</strong> this series completes the revision barrier, selective reuse, and evaluation path. The next topic asks how an agent distinguishes user-authorized compensation or withdrawal from a model's assumed “automatic undo,” especially when the original effect is irreversible or partially completed. This series does not continue tomorrow.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-28.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">用户改了目标，在途 Tool Call 还能回来吗？</strong><strong data-nav-language="en" hidden>The User Changed the Goal. What Happens to In-Flight Tool Calls?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
