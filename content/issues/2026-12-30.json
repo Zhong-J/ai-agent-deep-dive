@@ -1,0 +1,153 @@
+{
+  "date": "2026-12-30",
+  "slug": "partial-effect-compensation-authority-contract",
+  "readingMinutes": 19,
+  "topicId": "agent-partial-effect-compensation-authority-contract",
+  "series": {
+    "id": "agent-compensation-authority-internals",
+    "title": {
+      "zh": "Agent 补偿授权内核",
+      "en": "Agent Compensation Authority Internals"
+    },
+    "part": 1,
+    "total": 2,
+    "complete": false
+  },
+  "title": {
+    "zh": "审批已发出一半，Agent 能自己“撤销”吗？",
+    "en": "Approval Was Partly Sent. May the Agent “Undo” It on Its Own?"
+  },
+  "dek": {
+    "zh": "把部分成功拆成可核实的效果，定义补偿目标、授权来源与不可逆残留；说明为什么 withdraw、delete 和更正通知是不同的新动作。",
+    "en": "Decompose partial success into observable effects, define compensation goals and authority, and track irreversible residue. Withdrawal, deletion, and correction are distinct new actions."
+  },
+  "tags": [
+    "Agent runtime",
+    "Saga",
+    "Compensation",
+    "Authorization",
+    "Partial failure"
+  ],
+  "sections": [
+    {
+      "id": "proposition",
+      "title": {
+        "zh": "今日命题",
+        "en": "Today's proposition"
+      },
+      "html": {
+        "zh": "<p>接着昨天的 PR-42 案例：用户原先要 Agent 补齐 UI 变更并提交审批，后来改口“先别提交，只保留私人草稿”。对账发现旧操作 O7 并非简单成功或失败：审批服务创建了请求 A7，通知服务已把邮件 N7 发给两名审阅人，写入私人草稿 D7 却没有完成。此时模型可能说“我来撤销”，调用 <code>withdraw_approval(A7)</code>。这看似主动修复，实际上涉及新的资源状态变化；<code>delete_review(PR-42)</code> 和 <code>send_correction(N7)</code> 更是不同的副作用。用户禁止继续提交，不自动等于授权删除内容、撤回已发出的审批或再发一封更正邮件。</p>\n<p>“补偿”在分布式 workflow 中通常指后续动作试图抵消先前步骤的业务影响。它不是数据库的时间倒流。审批撤回后，邮件仍可能在收件箱里，审计事件仍存在，收件人也可能已看到内容。即使 API 名叫 <code>undo</code>，它的真实效果仍由工具合同与资源 owner 决定。对 Agent 来说，最先要做的不是选一个反向工具，而是把每个已发生、未发生和仍未知的效果列成账，再问当前目标允许达成什么后置条件。</p>\n<p><strong>今日问题：</strong>在部分成功和不可逆残留面前，运行时怎样区分“明确获授权的补偿策略”与“模型想当然的自动撤销”？今天建立效果账本、补偿合同与授权门；下一篇处理补偿本身的顺序、失败、幂等与验收。</p>",
+        "en": "<p>Continue yesterday's PR-42 case. The user initially asked the agent to add a UI change and submit for approval, then changed the goal to “do not submit yet; keep a private draft.” Reconciliation shows that old operation O7 was neither simply successful nor failed. The approval service created request A7. The notification service delivered message N7 to two reviewers. Saving private draft D7 did not complete. The model may say “I will undo it” and call <code>withdraw_approval(A7)</code>. That sounds helpful, but it is a new resource change. <code>delete_review(PR-42)</code> and <code>send_correction(N7)</code> are different side effects again. Forbidding further submission does not automatically authorize deletion, withdrawal of an already issued approval, or another outgoing message.</p>\n<p>In a distributed workflow, compensation means subsequent actions intended to counter some business effects of completed steps. It is not a database time machine. After approval withdrawal, the email can remain in the recipients' inboxes, the audit event persists, and someone may already have read the content. Even a tool named <code>undo</code> has effects determined by its contract and resource owner. The agent's first job is therefore not to choose a reverse tool. It is to ledger what happened, did not happen, and remains unknown, then ask which postcondition the current goal actually permits.</p>\n<p><strong>Today's question:</strong> under partial success and irreversible residue, how does a runtime distinguish an explicitly authorized compensation policy from a model's assumed “automatic undo”? Today we build an effect ledger, a compensation contract, and an authority gate. The next part will cover compensation order, failure, idempotency, and acceptance.</p>"
+      }
+    },
+    {
+      "id": "connection",
+      "title": {
+        "zh": "连接既有知识：已发生效果不随目标失效",
+        "en": "Connection: effects survive goal invalidation"
+      },
+      "html": {
+        "zh": "<p>前两篇建立了目标修订屏障：新 goal epoch 会使旧候选和未提交计划失效，在途写入必须按 operation ID 对账；旧读取可保留事实，但旧决定不继承授权。现在 O7 的部分效果已确认，问题从“要不要继续执行旧计划”转成“面对已发生效果要做什么”。目标版本可以让旧 <code>submit_for_approval</code> 失去未来执行资格，却不能把 A7 和 N7 从外部世界抹去。</p>\n<p>12 月 9 日曾指出部分失败的补偿是新效果，11 月 13 日指出发送后的更正不等于撤销；这些是边界提示。本期沿着这条边界向下实现：为每个原效果找到实际 owner 回执，区分业务上可逆、只可缓解、无法收回的部分，再为每个拟议补救动作单独验证目标、权限、对象与受众。与普通“失败就重试”不同，补偿可能扩大可见范围、产生新的收费或删除用户仍要保留的数据。</p>\n<p>工程上要分清两种授权来源。其一，用户在新目标中明确要求某项补救，例如“撤回 A7，但保留 PR-42 草稿”；其二，任务开始前已批准的 workflow 合同规定某种狭窄失败路径可自动补偿，例如付款明确失败时释放尚未使用的临时库存保留。两者都须有范围、对象、时效与效果边界。仅因模型认为“这样能把状态弄干净”，或因为工具目录里存在 <code>withdraw</code>，都不是授权。</p>",
+        "en": "<p>The previous two issues established the goal-revision barrier. A new goal epoch invalidates old proposals and uncommitted plans; dispatched writes require operation-ID reconciliation. Old reads can retain facts, but old decisions do not inherit authority. O7 now has confirmed partial effects. The question moves from “should the old plan keep running?” to “what should be done about effects that already occurred?” A goal revision can remove future execution eligibility from <code>submit_for_approval</code>; it cannot erase A7 and N7 from the external world.</p>\n<p>December 9 briefly stated that compensation after partial failure is a new effect. November 13 noted that a correction after sending does not undo the original send. Those were boundary statements. This issue implements the boundary. Find owner receipts for every original effect; separate what can be reversed in a business sense, what can only be mitigated, and what cannot be recalled. Then validate each proposed remedy against the current goal, authority, object, and audience. Unlike an ordinary retry, compensation can widen visibility, create a new charge, or delete content the user still wants preserved.</p>\n<p>There are two distinct sources of authority. One is an explicit new user instruction, such as “withdraw A7 but keep the PR-42 draft.” The other is a preapproved workflow contract that permits a narrow automatic remedy for a specific failure branch, such as releasing an unused inventory hold after a confirmed payment failure. Both need scope, target, lifetime, and effect limits. A model's wish to make the state look tidy, or the mere presence of a <code>withdraw</code> tool, supplies no authority.</p>"
+      }
+    },
+    {
+      "id": "mechanism",
+      "title": {
+        "zh": "机制：先建效果账，再准许补偿",
+        "en": "Mechanism: ledger the effects before authorizing a remedy"
+      },
+      "html": {
+        "zh": "<p><strong>第一步：把一次“部分成功”拆为效果向量。</strong>对 O7 不只存一个 <code>failed</code> 布尔值，而是分别记录 <code>A7=approval_created</code>、<code>N7=email_delivered</code>、<code>D7=draft_not_saved</code>。每项带 resource ID、owner、operation ID、提交时间、回执、可观测后置条件与证据等级。对于邮件，SMTP/通知服务的“已接受”“已投递”“收件人已读”是不同事实，不该被压成一个结果。若某项仍是 unknown，先对账；对未知审批请求直接执行撤回可能撤错对象，甚至触发重试创建。</p>\n<p><strong>第二步：定义期望状态而不是“反向调用”。</strong>新目标可能是“审批请求不再开放、PR-42 内容仍可作为私人草稿、不要再向审阅人发送内容”。这是一组后置条件，不是恢复到 O7 之前的所有字节。<code>withdraw_approval(A7)</code> 或许能关闭审批，却不能收回 N7；<code>delete_review(PR-42)</code> 会破坏“保留草稿”；<code>send_correction(N7)</code> 增加新外发，可能泄露更多信息。每个候选要写明意图、实际效果、残留、失败时状态和可否再次执行。工具名像“撤销”不等于满足目标。</p>\n<p><strong>第三步：为补偿动作建立新的授权记录。</strong>运行时从用户当前 goal epoch 或已批准的 workflow compensation policy 中提取 <code>grant</code>，至少包含原操作 O7、可补偿的效果 ID、允许的动作、对象范围、受众、到期与撤回条件。补偿不能从旧审批批准里借权：允许提交 A7，不推出允许删除 PR-42；允许向两名审阅人发送 N7，也不推出允许给他们再发更正。若用户只说“先别提交”，应先把事实告诉用户并提出可选择的补救方案；除非预授权策略精确覆盖当前情况，否则保持 hold，而不是替用户决定撤回范围。</p>\n<p><strong>第四步：在资源 owner 处重新核对前置条件。</strong>候选 <code>withdraw_approval(A7)</code> 要查 A7 当前仍开放、调用者具备撤回权限、没有另一位管理员已处理，以及该撤回是否会自动通知审阅人。owner 可能把撤回当成另一次外发或审计事件；这些默认副作用必须在执行合同中展开。若 A7 已批准或已关闭，补偿语义可能完全不同。通过结构化 schema 只能证明 <code>approval_id</code> 字段有效，不能证明这个具体审批可撤回、撤回对新目标有益或用户同意其附带通知。</p>\n<p><strong>第五步：保留不可逆残留与用户可见事实。</strong>即使撤回成功，效果账仍保留 N7 已投递，并把 A7 从 open 变为 withdrawn，D7 的私人草稿另行保存或补做。最终不能报告“恢复原状”；应报告“审批已撤回，邮件此前已投递，私人草稿已保存/尚未保存”。若撤回或保存也超时，它们各自有新的 operation ID 与 unknown 状态，不能在旧 O7 的状态字段上覆盖成“已解决”。补偿路径本身也可能部分成功。</p>\n<pre><code>observed = reconcile_original_effects(operation_id='O7')\ndesired = parse_current_goal_postconditions()\noptions = map_effects_to_remedies(observed, desired)\nfor option in options:\n  grant = find_explicit_or_preapproved_compensation_grant(option)\n  if not grant: hold_and_explain(option)\n  if not owner_preconditions_hold(option, observed): refresh_and_replan()\n  record_new_operation(option, grant, original_effect_ids=option.targets)\n  owner.conditional_execute(option)\nverify_new_state_and_report_irreversible_residue()</code></pre>\n<p>这段流程没有默认“每项成功操作都必须反向执行”。有时正确的补救是停止后续步骤、留下可审计的部分状态并求用户决定；有时一个预授权的释放保留动作确实应该自动执行。两种结果由具体合同决定，而非 Agent 对整洁状态的偏好。</p>",
+        "en": "<p><strong>Step 1: decompose “partial success” into an effect vector.</strong> Do not store one <code>failed</code> Boolean for O7. Record <code>A7=approval_created</code>, <code>N7=email_delivered</code>, and <code>D7=draft_not_saved</code> separately. Each entry carries resource ID, owner, operation ID, commit time, receipt, observable postcondition, and evidence grade. For mail, “accepted by the notification service,” “delivered,” and “read by the recipient” are different facts; do not collapse them into one outcome. If an item is still unknown, reconcile it first. Withdrawing an unknown approval could target the wrong object or even cause a retry to create another one.</p>\n<p><strong>Step 2: state the desired state rather than a “reverse call.”</strong> The new goal might require “the approval request is no longer open, PR-42 content remains available as a private draft, and no further content goes to reviewers.” Those are postconditions, not a demand to restore every byte to the state before O7. <code>withdraw_approval(A7)</code> may close the request but cannot unsend N7. <code>delete_review(PR-42)</code> violates “keep the draft.” <code>send_correction(N7)</code> creates another outbound effect and may expose more information. For each candidate, record intent, actual effect, residue, failure state, and retry behavior. A tool name that sounds like “undo” does not prove it reaches the goal.</p>\n<p><strong>Step 3: create fresh authority for the remedy.</strong> Extract a <code>grant</code> from the current user-goal epoch or a preapproved workflow compensation policy. At minimum, it identifies original operation O7, the effects eligible for remedy, permitted action, object scope, audience, expiry, and revocation conditions. Do not borrow authority from the original approval. Permission to submit A7 does not imply permission to delete PR-42. Permission to send N7 to two reviewers does not imply permission to send a correction. If the user only said “do not submit yet,” disclose what already happened and present available remedies. Hold unless a prior policy precisely covers this state; do not choose the withdrawal scope for the user.</p>\n<p><strong>Step 4: recheck preconditions at the resource owner.</strong> Before <code>withdraw_approval(A7)</code>, verify that A7 is still open, the actor has withdrawal authority, another administrator has not already handled it, and whether withdrawal itself notifies the reviewers. The owner may treat withdrawal as another outbound or auditable event; expand those defaults in the effect contract. If A7 has already been approved or closed, compensation semantics may change completely. A schema can show that <code>approval_id</code> is well formed. It cannot prove that this approval is withdrawable, that withdrawal serves the new goal, or that the user accepts its incidental notifications.</p>\n<p><strong>Step 5: preserve irreversible residue and user-visible truth.</strong> Even after successful withdrawal, the ledger retains N7 as delivered; A7 moves from open to withdrawn, and the private draft D7 must be saved or repaired separately. The final answer cannot say “restored the original state.” It should say “approval withdrawn; mail had already been delivered; private draft saved or not yet saved.” If withdrawal or saving times out, each has its own new operation ID and unknown state. Do not overwrite O7's record with “resolved.” The compensation path can itself partially succeed.</p>\n<pre><code>observed = reconcile_original_effects(operation_id='O7')\ndesired = parse_current_goal_postconditions()\noptions = map_effects_to_remedies(observed, desired)\nfor option in options:\n  grant = find_explicit_or_preapproved_compensation_grant(option)\n  if not grant: hold_and_explain(option)\n  if not owner_preconditions_hold(option, observed): refresh_and_replan()\n  record_new_operation(option, grant, original_effect_ids=option.targets)\n  owner.conditional_execute(option)\nverify_new_state_and_report_irreversible_residue()</code></pre>\n<p>This flow does not assume every successful step must be run backward. Sometimes the right recovery is to stop later steps, preserve an auditable partial state, and ask the user to choose. Sometimes a narrowly preauthorized release of a temporary hold should run automatically. The specific contract decides, not an agent's preference for a tidy state.</p>"
+      }
+    },
+    {
+      "id": "mathematics",
+      "title": {
+        "zh": "必要数学：补偿达标不等于状态相等",
+        "en": "Essential mathematics: compensation is not state equality"
+      },
+      "html": {
+        "zh": "<p>把原任务拆成状态转移：<code>S0 --T1→ S1 --T2→ S2</code>，其中 T1 创建 A7，T2 投递 N7。补偿 <code>C</code> 在 S2 之后产生 <code>S3=C(S2)</code>。理想化数据库 rollback 要求 <code>S3=S0</code>；现实中邮件无法从收件人记忆或邮箱中删除，审计记录也不应伪造消失。因此验收应是 <code>Post(S3,G_new)=true</code>，即 S3 满足新目标规定的可达后置条件，同时显式记录不可逆残留。<code>Post</code> 的变量是实际资源状态 S3 和当前目标 <code>G_new</code>，不是模型描述的“看起来已撤销”。</p>\n<p>一个补偿动作 c 获准提交，至少要满足 <code>Commit(c) ⇒ Observed(target_effect) ∧ Granted(c,G_new) ∧ OwnerCondition(c,S_current)</code>。<code>Observed</code> 要求知道原效果确实发生且对象正确；<code>Granted</code> 要求当前用户授权或预先批准的精确策略覆盖此动作；<code>OwnerCondition</code> 在资源提交时核验当前状态。三个条件分别阻止对未知对象盲撤、旧授权扩权，以及状态变化后的错误撤回。它们是硬门，不能用“补偿可能让用户满意”的平均收益分数抵消。</p>\n<p>若原效果集合为 <code>{A7,N7,D7}</code>，补偿只覆盖 A7 并不会使 N7 的风险归零。可写成残留集合 <code>R = Effects_committed − Effects_mitigated</code>，但“减”在这里是集合跟踪，不是数学上的效果逆元；N7 即使被更正，仍须列在“曾经外发”的历史中。工程意义是验收表不能只显示“补偿 workflow 成功”，必须逐项显示已缓解、仍在、未知和新产生的副作用。</p>",
+        "en": "<p>Decompose the original task into state transitions: <code>S0 --T1→ S1 --T2→ S2</code>, where T1 creates A7 and T2 delivers N7. A compensation <code>C</code> applied after S2 produces <code>S3=C(S2)</code>. An idealized database rollback would demand <code>S3=S0</code>. In reality, mail cannot be removed from recipients' inboxes or memories, and audit history should not be fabricated away. Acceptance should instead ask whether <code>Post(S3,G_new)=true</code>: does actual resource state S3 satisfy the reachable postconditions of current goal <code>G_new</code>, with irreversible residue recorded? <code>Post</code> is evaluated on real resource state and goal, not on the model's phrase “looks undone.”</p>\n<p>Before a compensation action c commits, require at least <code>Commit(c) ⇒ Observed(target_effect) ∧ Granted(c,G_new) ∧ OwnerCondition(c,S_current)</code>. <code>Observed</code> means the original effect actually occurred and the target object is correct. <code>Granted</code> means current user authority or a precisely preapproved policy covers this remedy. <code>OwnerCondition</code> checks live resource state at commit. These three hard gates prevent blind reversal of an unknown object, expansion of old authority, and a wrong withdrawal after state changes. An expected-benefit score for “the user might like the cleanup” cannot override any of them.</p>\n<p>If the original effect set is <code>{A7,N7,D7}</code>, mitigating A7 does not reduce N7's risk to zero. One may track a residue set <code>R = Effects_committed − Effects_mitigated</code>, but the subtraction denotes bookkeeping, not an algebraic inverse of effects. Even if N7 receives a correction, it remains in “previously disclosed” history. The acceptance table therefore cannot simply say “compensation workflow succeeded.” It must identify what was mitigated, what persists, what is unknown, and what new effects were introduced.</p>"
+      }
+    },
+    {
+      "id": "implications",
+      "title": {
+        "zh": "对 Agent 系统的影响",
+        "en": "Implications for agent systems"
+      },
+      "html": {
+        "zh": "<p>补偿需要独立的工具合同，而不是给每个写工具随手配一个同名逆操作。合同必须声明触发条件、原效果 ID、资源前置条件、新效果及外部可见性、是否可重复、失败后的状态与验收依据。runtime 可先生成无副作用的补救方案供用户选择；真正执行时再按当前目标和 owner 回执验证。工具描述里的“自动撤销”不能替代这些字段。</p>\n<p>用户界面要把“停止未来工作”和“修复既有工作”分开呈现。接收到“先别提交”后，可以立即拦截未派发写入；对已发出的 A7/N7，只能在对账后说明状态与可选动作。若用户批准撤回，确认结果也应列出邮件已送达的残留。若没有批准又没有预授权策略，保持现状并请求选择，不能假装任务已经恢复为私人状态。</p>\n<p>可观测性方面，原 O7 与新补偿 C8 必须有不同的 operation ID，双向关联却保留独立回执。日志要能回答：是谁授权了 C8、它针对哪项真实效果、执行前 A7 是什么状态、工具默认通知了谁、执行后哪些后置条件通过。下一篇将在此基础上讨论多个补偿的先后、补偿失败时如何恢复，以及怎样用模拟资源验证最终状态。</p>",
+        "en": "<p>Compensation needs its own tool contract, not a mechanically paired inverse for every write tool. The contract names the trigger, original effect IDs, resource preconditions, new effect and external visibility, retry behavior, failure states, and acceptance evidence. The runtime may generate side-effect-free remedy options for a user to select. Actual execution still checks current goal and owner receipts. A tool description saying “automatically undo” does not replace those fields.</p>\n<p>The user interface should separate “stop future work” from “repair existing work.” After “do not submit yet,” the agent can immediately fence undispatched writes. For A7 and N7, it can describe status and available options only after reconciliation. If the user approves withdrawal, the confirmation should still mention the delivered mail as residue. Without approval or a precisely preauthorized policy, hold and ask for a choice; do not pretend the task has returned to a private state.</p>\n<p>For observability, original O7 and new compensation C8 need distinct operation IDs. Link them bidirectionally, but preserve independent receipts. The trace should answer who granted C8, which real effect it targeted, A7's state before execution, whom the tool notified by default, and which postconditions passed afterward. Tomorrow's part will use this base to examine ordering across several compensations, recovery when compensation fails, and verification in simulated resources.</p>"
+      }
+    },
+    {
+      "id": "tradeoffs",
+      "title": {
+        "zh": "取舍与失败模式",
+        "en": "Trade-offs and failure modes"
+      },
+      "html": {
+        "zh": "<p>预授权自动补偿能在高频、可预测的失败路径减少等待，例如释放一个仅临时占用、还未对外承诺的保留；但授权范围必须和效果类型绑定，不能从“自动释放库存”推广成“自动退款、删除记录或发送更正”。对人际沟通、付款和数据披露等高损失效果，用户目标一旦含糊，停下让人选择往往比快速“修复”更可靠。停下并非什么也不做：只读对账、保全证据和列出选项仍可继续。</p>\n<p>补偿也可能产生竞态：A7 在读取时开放，撤回前已被另一位管理员批准；通知服务报告已接受，但收件人后来才收到；一个撤回 API 默认触发邮件。若没有 owner 条件和真实效果回读，Agent 会把“调用返回 200”误当成任务已恢复。补偿重试还可能重复外发；若结果 unknown，先按 C8 的 operation ID 对账，不能靠相同参数再执行一次。</p>\n<p>最后，审计不是“成功后把旧记录标成 canceled”。原始已发生效果、补偿的新效果、未逆转残留和当前目标应并存。否则之后的 Agent 会从压缩历史里学到“邮件已撤销”这种虚假前提，再做出新的错误决定。</p>",
+        "en": "<p>Preapproved automatic compensation can reduce waiting on frequent, predictable failure paths, such as releasing a purely temporary inventory hold that made no external promise. The grant must be tied to that effect type. “Automatically release inventory” cannot expand into “automatically refund, delete a record, or send a correction.” For interpersonal communication, payments, and data disclosure, holding for a human choice is often safer when the new goal is ambiguous. Holding is not inactivity: read-only reconciliation, evidence preservation, and presenting options can continue.</p>\n<p>Compensation has its own races. A7 is open when read but another administrator approves it before withdrawal. A notification service reports acceptance and the recipient receives the message later. A withdrawal API sends a default email. Without owner conditions and effect readback, the agent can mistake an HTTP 200 for restored task state. A retry of compensation can also duplicate an outbound message. If C8's outcome is unknown, reconcile by C8's operation ID before doing anything again with the same arguments.</p>\n<p>Audit is not marking the old record “cancelled” after a remedy succeeds. The original committed effects, the new compensating effects, irreversible residue, and current goal must coexist. Otherwise a later agent reading compressed history may inherit the false premise “the email was undone” and make another wrong decision.</p>"
+      }
+    },
+    {
+      "id": "takeaways",
+      "title": {
+        "zh": "可以带走的判断",
+        "en": "Reusable judgments"
+      },
+      "html": {
+        "zh": "<ol><li>部分成功要逐项列真实效果；一个失败状态不能概括整个 workflow。</li><li>补偿以新目标的可达后置条件验收，不要求也不声称外部世界回到原样。</li><li>原动作的批准不自动授权撤回、删除、退款或更正；补偿要有独立 grant。</li><li>未知原效果先对账，补偿在 owner 处重验对象、状态、权限及默认副作用。</li><li>用户答复须保留不可逆残留，并把原操作与补偿操作分别记录。</li></ol>",
+        "en": "<ol><li>Break partial success into real effects; one failure flag cannot summarize a whole workflow.</li><li>Accept compensation against reachable postconditions of the new goal, not an imagined return to the exact original world.</li><li>Approval of an original action does not automatically grant withdrawal, deletion, refund, or correction. A remedy needs its own grant.</li><li>Reconcile unknown original effects first; recheck target, state, authority, and default side effects at the owner before compensation.</li><li>Preserve irreversible residue in the user-facing answer and record original and compensating operations separately.</li></ol>"
+      }
+    },
+    {
+      "id": "sources",
+      "title": {
+        "zh": "资料与证据边界",
+        "en": "Sources and evidence boundaries"
+      },
+      "html": {
+        "zh": "<ul><li><a href='https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf'>Garcia-Molina 与 Salem，Sagas 论文</a>：原始研究提出由局部事务与补偿事务组成的长事务框架；本文不把 Saga 机制当用户授权来源。</li><li><a href='https://learn.microsoft.com/en-us/azure/architecture/patterns/compensating-transaction'>Microsoft Azure Architecture Center：Compensating Transaction</a>：官方架构指南指出并发变化与业务规则可使补偿复杂于恢复原状态；是架构参照，不是 PR-42 的实际产品行为。</li><li><a href='https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/saga-orchestration.html'>AWS Prescriptive Guidance：Saga Orchestration</a>：官方文档讨论协调者、补偿、幂等、最终一致性与可观测性取舍。</li><li><a href='https://docs.temporal.io/encyclopedia/event-history'>Temporal 官方 Event History 文档</a>：持久操作事件历史的产品参照；本文的 O7/C8 效果账本为编辑性设计。</li></ul><p>链接于 2026-12-30 核验可访问。PR-42、A7/N7/D7、撤回和更正工具均为教学场景；补偿 grant、状态谓词、伪代码及验收规则是本文的编辑性 Agent 架构分析，不代表 cited 系统原生实现相同授权门。</p>",
+        "en": "<ul><li><a href='https://www.cs.cornell.edu/andru/cs711/2002fa/reading/sagas.pdf'>Garcia-Molina and Salem, Sagas</a>: original research on long-lived transactions composed of local and compensating transactions. A saga mechanism is not treated here as user authorization.</li><li><a href='https://learn.microsoft.com/en-us/azure/architecture/patterns/compensating-transaction'>Microsoft Azure Architecture Center: Compensating Transaction</a>: official architecture guidance noting that concurrent changes and business rules can make a remedy more complex than restoring old state; it is not evidence of PR-42 product behavior.</li><li><a href='https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/saga-orchestration.html'>AWS Prescriptive Guidance: Saga Orchestration</a>: official discussion of coordination, compensation, idempotency, eventual consistency, and observability trade-offs.</li><li><a href='https://docs.temporal.io/encyclopedia/event-history'>Official Temporal Event History documentation</a>: a product reference for durable operation histories; the O7/C8 effect ledger here is editorial design.</li></ul><p>Links were checked for accessibility on 2026-12-30. PR-42, A7/N7/D7, and the withdrawal and correction tools are teaching examples. Compensation grants, state predicates, pseudocode, and acceptance rules are editorial agent-architecture analysis, not a claim that the cited systems implement identical authority gates natively.</p>"
+      }
+    },
+    {
+      "id": "continuity",
+      "title": {
+        "zh": "本期完成与下一起点",
+        "en": "What is complete and where we continue"
+      },
+      "html": {
+        "zh": "<p><strong>本期已讲完：</strong>把部分成功拆为 A7 审批请求、N7 通知和 D7 草稿等逐项效果；以新目标的可达后置条件而非“回到原样”定义补偿；区分用户明确批准与事前精确策略两类 grant；在 owner 边界核对对象、状态、权限和默认副作用；不可逆残留保持可见。</p><p><strong>尚未讲完：</strong>多个补偿步骤之间的依赖和次序、补偿自身超时或部分成功、重复执行与幂等、何时需人工升级，以及怎样用资源后置条件验收整条恢复轨迹。</p><p><strong>下一篇起点：</strong>从 A7 已撤回但 N7 已投递、D7 仍未保存的状态出发，设计 C8 撤回与 D8 保存草稿的执行图、故障注入和最终验收。本专题明天续讲第 2/2 篇。</p>",
+        "en": "<p><strong>Completed today:</strong> partial success became individual effects for approval A7, notification N7, and draft D7. Compensation is defined by reachable postconditions of the new goal rather than “returning to the original state.” We separated explicit user approval from a narrow preapproved policy grant, checked target, state, authority, and default side effects at the owner, and kept irreversible residue visible.</p><p><strong>Still open:</strong> dependencies and ordering among multiple remedies, timeouts or partial success in compensation itself, retries and idempotency, when to escalate to a human, and acceptance from resource postconditions across the full recovery trace.</p><p><strong>Next starting point:</strong> begin with A7 withdrawn, N7 already delivered, and D7 still unsaved. Design the execution graph for withdrawal C8 and draft save D8, fault injection, and final acceptance. This series continues tomorrow with part 2/2.</p>"
+      }
+    }
+  ],
+  "continuation": {
+    "status": "continues",
+    "established": {
+      "zh": [
+        "部分成功必须按效果对象记录，不以单个 workflow 成败覆盖 A7/N7/D7",
+        "补偿以新目标可达后置条件验收，已投递邮件等不可逆残留不能伪称撤销",
+        "补偿需要当前用户明确 grant 或事前精确限定的自动补偿策略；原提交授权不自动扩权",
+        "执行前在资源 owner 核对真实原效果、对象状态、权限及补偿默认副作用"
+      ],
+      "en": [
+        "Partial success is recorded per effect object rather than one workflow success/failure flag for A7/N7/D7",
+        "Compensation is accepted against reachable postconditions of the new goal; delivered mail and other irreversible residue cannot be described as undone",
+        "A remedy requires an explicit current user grant or a narrowly preapproved automatic policy; original submission authority does not expand automatically",
+        "Before execution the resource owner checks the original effect, target state, authority, and incidental effects of the remedy"
+      ]
+    },
+    "next": {
+      "zh": "第 2/2 篇从 A7 已撤回、N7 已投递、D7 未保存的部分状态出发：补偿依赖图、超时/重试与幂等、人工升级，以及资源后置条件验收。",
+      "en": "Part 2/2 starts with A7 withdrawn, N7 delivered, and D7 unsaved: compensation dependencies, timeout/retry/idempotency, human escalation, and resource-postcondition acceptance."
+    }
+  }
+}
