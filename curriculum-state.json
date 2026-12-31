@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2026-12-30",
-  "latestIssueDate": "2026-12-30",
+  "generatedAt": "2026-12-31",
+  "latestIssueDate": "2026-12-31",
   "completedTopics": [
+    "agent-compensation-execution-graph-idempotency-acceptance",
     "agent-goal-revision-selective-fact-reuse-dependency-replanning",
     "agent-tool-candidate-budget-verification-wrong-effect-evaluation",
     "agent-multiple-tool-calls-output-order-causal-dependencies",
@@ -54,6 +55,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "agent-compensation-authority-internals",
     "goal-revision-barrier-internals",
     "tool-candidate-selection-internals",
     "multi-call-causal-order-internals",
@@ -106,6 +108,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2026-12-31",
+      "topicId": "agent-compensation-execution-graph-idempotency-acceptance",
+      "seriesId": "agent-compensation-authority-internals",
+      "part": 2,
+      "complete": true
+    },
     {
       "date": "2026-12-30",
       "topicId": "agent-partial-effect-compensation-authority-contract",
@@ -856,26 +865,5 @@
       "complete": false
     }
   ],
-  "pendingSeries": {
-    "id": "agent-compensation-authority-internals",
-    "nextPart": 2,
-    "established": {
-      "zh": [
-        "部分成功必须按效果对象记录，不以单个 workflow 成败覆盖 A7/N7/D7",
-        "补偿以新目标可达后置条件验收，已投递邮件等不可逆残留不能伪称撤销",
-        "补偿需要当前用户明确 grant 或事前精确限定的自动补偿策略；原提交授权不自动扩权",
-        "执行前在资源 owner 核对真实原效果、对象状态、权限及补偿默认副作用"
-      ],
-      "en": [
-        "Partial success is recorded per effect object rather than one workflow success/failure flag for A7/N7/D7",
-        "Compensation is accepted against reachable postconditions of the new goal; delivered mail and other irreversible residue cannot be described as undone",
-        "A remedy requires an explicit current user grant or a narrowly preapproved automatic policy; original submission authority does not expand automatically",
-        "Before execution the resource owner checks the original effect, target state, authority, and incidental effects of the remedy"
-      ]
-    },
-    "next": {
-      "zh": "第 2/2 篇从 A7 已撤回、N7 已投递、D7 未保存的部分状态出发：补偿依赖图、超时/重试与幂等、人工升级，以及资源后置条件验收。",
-      "en": "Part 2/2 starts with A7 withdrawn, N7 delivered, and D7 unsaved: compensation dependencies, timeout/retry/idempotency, human escalation, and resource-postcondition acceptance."
-    }
-  }
+  "pendingSeries": null
 }
