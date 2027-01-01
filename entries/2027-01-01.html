@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <link rel="icon" href="data:,">
+  <title>每条子结论都对，为什么汇总句仍是假的？ · AI Agent Deep Dive</title>
+  <link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="issue-page">
+  <header class="topbar">
+    <a class="wordmark" href="../index.html"><i></i><span>AI Agent<br><b>Deep Dive</b></span></a>
+    <div class="language-switch" role="group" aria-label="Language">
+      <button type="button" data-set-language="zh" aria-pressed="true">中文</button>
+      <button type="button" data-set-language="en" aria-pressed="false">English</button>
+    </div>
+  </header>
+  <main>
+    <article class="lesson" data-language="zh">
+      <p class="kicker">Agent 答复合成内核 · 第 1/2 篇</p>
+      <h1>每条子结论都对，为什么汇总句仍是假的？</h1>
+      <p class="dek">把 Agent 的最终答复视作带类型的主张编译：核对分母、时间、覆盖与受众，才能安全聚合区域指标，并阻止“局部正确”被写成“全局结论”。</p>
+      <div class="issue-meta"><span>2027-01-01</span><span>约 19 分钟</span><span>Answer synthesis / Provenance / Aggregation / Claim verification / Agent evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-zh" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>今日命题</h2></header>
+        <div class="section-copy"><p>两个子任务分别核对虚构发布 R-17 的健康情况。Worker E 从欧洲服务读取：09:00 同一窗口内，100 个被观察租户中 90 个健康，比例 90%。Worker N 从北美服务读取：同一窗口内，20 个被观察租户中 10 个健康，比例 50%。两条报告都正确。最终 Agent 却写：“R-17 全球健康率为 70%，可以发布。”这句话至少犯三个不同错误：把 90% 与 50% 简单平均得到 70%，忽略了分母 100 与 20；未观察 APAC，却把 EU+NA 称为“全球”；把健康率直接变成“可以发布”的决定，跳过了独立的发布验收和授权。</p>
+<p>即使修正算术，<code>(90+10)/(100+20)=83.3%</code> 也只能描述“在相同定义、相同时间、互不重叠的 EU+NA 观测租户中”的比例。如果两个 Worker 的时间窗口不同、租户集合有重叠，或健康定义不同，连这个合并比例都不能成立。另一个常见错误更隐蔽：最终句保留正确数值，却删掉“仅观测租户”“截至 09:00”“APAC 缺失”，使读者以为它覆盖全部用户和当前状态。</p>
+<p><strong>今日命题：</strong>最终答复不是对一堆正确句子的自由摘要，而是对带类型、范围和来源的主张做受约束的编译。模型可以负责把合格主张写得清楚，不能在汇总时偷偷扩大分母、时间、量词或受众。本文建立原子主张、聚合前置条件和句子级许可；下一篇处理互相冲突的主张、核验器与上线评测。</p></div>
+      </section>
+      <section class="lesson-section" id="connection-zh" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>连接已有知识：从证据包到最终句子</h2></header>
+        <div class="section-copy"><p>11 月 18 日我们讨论三个工具观察如何对齐成 context packet，避免模型把逐条真实结果拼成一个虚假的共同状态；11 月 8 日讨论多 Agent 的证据来源和反驳关系；12 月 16 日讨论跨资源各自最新仍不保证同一时刻的联合前提。这些知识回答了模型输入和执行门的问题。今天把边界移到<strong>对读者发布的最终句子</strong>：即使 context packet 正确，生成阶段仍可能省略限定词、改写量词或推导一个没有证据的“整体安全”。答复本身也需要一份可检查的合同。</p>
+<p>把 Worker 输出分成“原子主张”和“叙述”。E 的原子主张不是一个裸 <code>90%</code>，而是 <code>{release:R-17, metric:healthy_tenants, numerator:90, denominator:100, region:EU, observed_only:true, window:09:00, definition:v3, source:E}</code>。N 同理。叙述可以帮助人理解，但不能成为聚合的唯一输入。每个字段都是判断能否合并、比较或公开的一部分。若某字段缺失，结论应缩小范围或保持未知，不能由语言模型补想一个默认值。</p>
+<p>最终答复还要考虑受众。一个 Worker 可能合法读取内部诊断字段，但用户要的是可对外分享的发布摘要；另一个 Worker 给出客户可见的状态。事实成立与可对外披露是不同谓词。发布给某受众之前，句子所依赖的字段、推导值和引用都应通过该受众的许可投影。删掉敏感字段后若已无法支持结论，就不能只保留结论、把证据藏起来。</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-zh" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>机制：主张编译，而非自由拼接</h2></header>
+        <div class="section-copy"><p><strong>第一层：摄取并冻结原子主张。</strong>每个 Worker 返回事实字段、来源定位、资源版本、观察窗口、统计口径、覆盖范围、错误与缺失。runtime 给主张稳定 ID，例如 <code>E1</code> 与 <code>N1</code>；原始证据不可被最终生成器改写。E1 的“100 个被观察租户”必须保留 <code>observed_only</code>，N1 的“20 个”也一样。若来源只给百分比不给分母，聚合器不能猜出权重；可原样报告两地比例并说明无法得出合并率。</p>
+<p><strong>第二层：建立可比性与覆盖表。</strong>在任何算术前检查 release ID、指标定义、单位、时间窗口、租户去重键和地区集合是否兼容。EU 与 NA 可合并的条件是：同一健康定义 v3、同一 09:00 窗口、分母对应不重叠的观测租户，并且两边没有把“无结果”误算成健康或不健康。APAC 缺失进入 coverage 表，不等于 APAC 为零问题或零租户。若 NA 的窗口是 10:00，系统可分别给两条带时间的事实，却不制造一个“同一时刻 83.3%”值。</p>
+<p><strong>第三层：只通过合法运算生成派生主张。</strong>对计数先核对 disjointness，再求和；对率从分子与分母重算，不平均百分比；对“改善”要有同口径基线；对“全部”要证明目标总体覆盖完整；对“因为 X 导致 Y”需因果证据，不能从相关趋势自动推出。每个派生主张带公式、输入 claim ID、适用域和不能说的更广结论。例如 <code>U1=(100/120, EU∪NA observed, 09:00, v3, inputs:E1,N1)</code>。U1 不蕴含 global，也不蕴含 safe_to_ship。</p>
+<p><strong>第四层：从可发布主张生成句子计划。</strong>先规定要回答的用户问题和受众，再为每句拟写一个句子合同：主张 ID、允许的量词、必须保留的限定词、引用与披露级别。安全的句子可为：“截至 09:00，在按 v3 定义观测的 EU 与 NA 租户中，100/120 健康（83.3%）；APAC 未纳入，因此无法给出全球比例。”若要谈发布决定，另起一句说明当前发布门的健康、风险、审批与未知效果是否各自通过；仅有 U1 时应说“健康数据不足以单独作出发布决定”。</p>
+<p><strong>第五层：逐句核验并投影给读者。</strong>句子生成后，检查其每个数字能追溯到哪项输入，谓词与量词是否在主张范围内，时间与受众限制是否仍显示。句子“EU 与 NA 观测样本 83.3% 健康”可以通过；“全球 83.3% 健康”因覆盖缺口拒绝；“可以发布”因缺发布合同拒绝；“90% 的客户健康”因把 tenant 换成 customer 拒绝。验证器不应通过“语言看起来保守”作判据，而应比较结构化 claim、派生规则与最终文本。若不能机械解析一句话的含义，让独立 reviewer 处理，或退回更窄、更明确的模板句。</p>
+<pre><code>claims = ingest_workers_with_provenance(results)
+compatible = align(claims, entity, metric, definition, window, population)
+derived = derive_only_with_valid_rules(compatible)
+coverage = compare_observed_to_target_population(derived)
+sentences = render_with_required_qualifiers(derived, coverage, audience)
+for sentence in sentences:
+  assert traceable_claims(sentence)
+  assert no_scope_or_quantifier_expansion(sentence)
+  assert permitted_for_audience(sentence)
+publish(sentences_or_explicit_unknowns)</code></pre>
+<p>这是一条“证据→主张→派生主张→句子”的编译链。LLM 可以做抽取、提出候选句和改善可读性，但分母合并、量词扩张和受众许可由 runtime 的显式规则或独立评审把关。若用户问的是真正的全球值而 APAC 缺失，正确结果是说明缺口和下一步取证，不是把 EU+NA 的局部结果换个标题。</p></div>
+      </section>
+      <section class="lesson-section" id="mathematics-zh" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>必要数学：平均百分比为何不成立</h2></header>
+        <div class="section-copy"><p>设地区 i 的健康数为 <code>h_i</code>，被观察租户数为 <code>n_i</code>，健康率为 <code>r_i=h_i/n_i</code>。在地区集合互不重叠、定义和窗口相同的前提下，合并率为 <code>r_union=(Σh_i)/(Σn_i)</code>。本例 EU 有 <code>h_E=90,n_E=100</code>，NA 有 <code>h_N=10,n_N=20</code>，所以 <code>r_union=100/120≈83.3%</code>，而 <code>(90%+50%)/2=70%</code> 把 100 与 20 当成相同权重。工程意义：工具如果只返回率、不返回分子分母，最终答复不该发明“总体率”。</p>
+<p>合并值仍受覆盖限制。令 <code>T</code> 是用户问的目标总体，<code>O</code> 是已观察且可去重的租户集合。只有能证明 <code>O=T</code>，才可把 <code>r_union</code> 称为该总体的率；否则它只属于 O。若 APAC 未观察，<code>O⊂T</code>。这里的 <code>⊂</code> 表示真子集，说明“EU+NA 观测样本”小于“全球目标总体”；并不推断 APAC 的健康率高低。若连目标总体大小都未知，就不能用一个漂亮的覆盖百分比替代缺失事实。</p>
+<p>用逻辑记号写，<code>E1∧N1 ⊭ GlobalHealthy(R-17)</code>：两条地区主张同时为真，也不蕴含全球结论。符号 <code>⊭</code> 表示“不能由前提推出”。若要得到全球率，除了 E1 与 N1，还需 APAC 等区域的完整覆盖、相同统计定义和共同时间基准；若要得到“可发布”，还需另外的决策谓词。这个公式不是深奥数学，而是对最终一句话的必要前提做清单。</p></div>
+      </section>
+      <section class="lesson-section" id="implications-zh" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>对 Agent 系统的影响</h2></header>
+        <div class="section-copy"><p>最终答复应有一个中间表示，而不是把 Worker 的文字直接串给总结模型。每句对外主张的输入 claim ID、推导、限定词与受众许可都能被追踪；缺失字段会阻断对应的强结论，但不会阻断较窄的真实陈述。对用户最有帮助的输出经常是“我们能确认 EU/NA 观测样本 83.3%，尚无 APAC 数据”，而非一个伪完整全球数字。</p>
+<p>系统应把数字计算与语义修辞分开。计数、加权率、集合去重和覆盖检查用确定性逻辑处理；LLM 负责提出适合读者的句子，但不能改变 claim 类型。模型生成了“所有客户”时，后验审核会发现 <code>tenant</code> 变成 <code>customer</code>，应拒绝或改回“被观察租户”。在受众权限方面，允许内部推导并不自动允许把内部字段或由它推断出的敏感值发给外部读者。</p>
+<p>评估也要从“回答看起来合理”转向逐句后置条件：数字可复算、范围不放大、时间不漂移、量词有覆盖证据、受众可披露、未知明确保留。下一篇将在此基础上处理两个 Worker 真正冲突时如何停、怎样评估 verifier 的误放与误拒，以及生成模型与 verifier 共享错误来源的问题。</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-zh" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>取舍与失败模式</h2></header>
+        <div class="section-copy"><p>主张 schema 太粗，最终句容易偷换“租户/用户”“观测/全部”“当前/某时”；schema 太细，Worker 接入成本和人工维护负担升高。可以先对高影响结论强制完整字段，对普通背景信息允许较宽的引用，但一旦句子使用“全球”“全部”“下降”“安全”等量词或判断，必须补足相应证明。格式校验只是底层，语义类型与覆盖更重要。</p>
+<p>过度保守的编译器可能几乎不写总结，让读者只得到碎片；过度激进的编译器把每个缺口都当成可推断默认。合适的折中是渐进式陈述：先给最窄可证范围，再明确缺口与需要的下一项数据。若两地区分母重叠但无法去重，不应因不能给合并率而隐藏各地区仍有效的结果。</p>
+<p>“所有来源都同意”也不保证全球结论。几个 Worker 可能都在同一观测子集上工作，或从相同上游报表复制数据。来源去重、覆盖和权限必须各自检查。另一风险是生成器与审核器共享同一个精简摘要，都会遗漏 APAC；独立核验至少要能读原始 claim envelope 和用户问题，而非只读生成器的草稿。</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-zh" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>可以带走的判断</h2></header>
+        <div class="section-copy"><ol><li>每条子结论正确，不推出最终汇总句正确；最终句也是一个需要证明的新主张。</li><li>比率聚合须保留分子、分母、去重集合、同口径定义与共同时间窗。</li><li>“全球”“全部”“改善”“可发布”等词各自增加前置条件，不能由局部数据自动升级。</li><li>最终答复逐句绑定来源、推导、限定词与受众许可；删掉证据时不能保留更强结论。</li><li>缺数据时先说可证明的窄范围，再说明缺口与取证起点。</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-zh" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>资料与证据边界</h2></header>
+        <div class="section-copy"><ul><li><a href='https://www.w3.org/TR/vocab-data-cube/'>W3C RDF Data Cube Vocabulary</a>：统计观察的维度、指标与属性的规范参照；本文的 claim schema 是编辑性设计。</li><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a>：主张与其来源活动之间血缘关系的规范参照；来源存在不等于结论自动获准发布。</li><li><a href='https://arxiv.org/abs/2305.14251'>Min 等，FActScore</a>：作者提出长文本中细粒度原子事实评估并报告实验；不证明加权汇总、范围或受众许可自动正确。</li><li><a href='https://arxiv.org/abs/2403.18802'>Wei 等，Long-form factuality in large language models</a>：作者报告长文本事实性评测方法；本文的句子合同与产品门为编辑分析。</li><li><a href='https://www.postgresql.org/docs/current/functions-aggregate.html'>PostgreSQL 官方 Aggregate Functions 文档</a>：确定性聚合操作的产品参照；业务分母和覆盖前提仍由任务合同提供。</li></ul><p>链接于 2027-01-01 核验可访问。R-17、EU/NA/APAC 数值、E1/N1/U1 与伪代码为原创教学示例。83.3% 是示例算术，不代表真实产品指标；“可发布”的门控为编辑性系统设计。</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-zh" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>本期完成与下一起点</h2></header>
+        <div class="section-copy"><p><strong>本期已讲完：</strong>将 Worker 结果变为带分子、分母、群体、时间、定义、来源与受众的原子主张；只在集合去重、同口径与同窗口成立时派生加权汇总；把“全球”“全部”“可发布”等词视作新的证明义务；用句子合同保留限定词与引用。</p><p><strong>尚未讲完：</strong>当两个 Worker 对同一范围给出真正冲突的事实，如何选择重读、注明冲突或停止；句子级 verifier 怎样避免与生成器共享错误；如何用成对范围、时间、分母与受众样本量化误放、误拒和最终答复质量。</p><p><strong>下一篇起点：</strong>让 R-17 的 NA Worker 给出同一指标的两个不同 revision，构造真实冲突；再建立句子核验、受众发布门与评测。本专题明天续讲第 2/2 篇。</p></div>
+      </section>
+    </article>
+    <article class="lesson" data-language="en" hidden>
+      <p class="kicker">Agent Answer Composition Internals · Part 1 of 2</p>
+      <h1>Every Subtask Claim Is True. Why Is the Summary Sentence False?</h1>
+      <p class="dek">Treat the final answer as compilation of typed claims. Check denominators, time windows, coverage, and audience before aggregating regional metrics or turning local facts into global conclusions.</p>
+      <div class="issue-meta"><span>2027-01-01</span><span>19 min read</span><span>Answer synthesis / Provenance / Aggregation / Claim verification / Agent evaluation</span></div>
+
+      <section class="lesson-section" id="proposition-en" data-section-id="proposition">
+        <header class="section-label"><span>01</span><h2>Today's proposition</h2></header>
+        <div class="section-copy"><p>Two subtasks assess a fictional release R-17. Worker E reads a European service: in the 09:00 observation window, 90 of 100 observed tenants are healthy, or 90%. Worker N reads a North American service: in the same window, 10 of 20 observed tenants are healthy, or 50%. Both reports are correct. The final agent writes: “R-17 has a 70% global health rate and is safe to ship.” That sentence contains at least three different errors. It averages 90% and 50% without weighting the denominators 100 and 20. It calls EU+NA “global” although APAC was not observed. It then converts a health statistic into a deployment decision without a separate release acceptance contract or authority.</p>
+<p>Correcting the arithmetic gives <code>(90+10)/(100+20)=83.3%</code>, but even that describes only “observed EU and NA tenants under the same definition and time window, with no overlap.” If the workers used different time windows, overlapping tenant sets, or different definitions of healthy, the combined rate itself is invalid. A subtler failure preserves the correct number but removes “observed tenants,” “as of 09:00,” or “APAC missing.” Readers are then led to believe the statement covers all users and current state.</p>
+<p><strong>Today's proposition:</strong> a final answer is not a free-form summary of individually true sentences. It is a constrained compilation of claims with types, scope, and provenance. A model can render eligible claims clearly; it cannot silently expand a denominator, time window, quantifier, or audience while merging them. This issue builds atomic claims, aggregation preconditions, and sentence-level permission. The next part will handle conflicting claims, verifiers, and release evaluation.</p></div>
+      </section>
+      <section class="lesson-section" id="connection-en" data-section-id="connection">
+        <header class="section-label"><span>02</span><h2>Connection: from evidence packet to final sentence</h2></header>
+        <div class="section-copy"><p>On November 18 we aligned three tool observations into a context packet so individually true results would not form a fictional joint state. On November 8 we examined provenance and rebuttal across agents. On December 16 we showed that independently current resource reads do not prove a joint premise at one instant. Those lessons concern model input and execution gates. Today's boundary is the <strong>final sentence released to a reader</strong>. Even from a correct context packet, generation can drop qualifiers, change quantifiers, or infer an unsupported “overall safe” conclusion. The answer itself needs a checkable contract.</p>
+<p>Separate worker output into atomic claims and prose. E's atomic claim is not a bare <code>90%</code>. It is approximately <code>{release:R-17, metric:healthy_tenants, numerator:90, denominator:100, region:EU, observed_only:true, window:09:00, definition:v3, source:E}</code>. N produces the corresponding record. Prose can help readers, but cannot be the only input to aggregation. Every field affects whether numbers may be merged, compared, or disclosed. If a field is absent, narrow the conclusion or preserve unknown. Do not let a language model invent a convenient default.</p>
+<p>The final answer also has an audience. A worker may legally read an internal diagnostic field while the user requests an externally shareable release summary. Another worker may report customer-visible status. Factual truth and permission to disclose to a particular audience are separate predicates. Before release, the fields, derived values, and citations that support a sentence need a projection allowed for that audience. If removing restricted fields removes the support for a conclusion, do not leave the conclusion while hiding its evidence.</p></div>
+      </section>
+      <section class="lesson-section" id="mechanism-en" data-section-id="mechanism">
+        <header class="section-label"><span>03</span><h2>Mechanism: compile claims rather than concatenate prose</h2></header>
+        <div class="section-copy"><p><strong>Layer 1: ingest and freeze atomic claims.</strong> Each worker returns fields, a source locator, resource revision, observation window, metric definition, coverage, errors, and missingness. The runtime gives each claim a stable ID such as <code>E1</code> or <code>N1</code>; the final generator cannot rewrite the underlying evidence. E1's “100 observed tenants” retains <code>observed_only</code>, as does N1's 20. If a source reports only percentages without denominators, an aggregator cannot invent weights. It can report the two regional rates separately and say that a combined rate is not established.</p>
+<p><strong>Layer 2: build comparability and coverage tables.</strong> Before arithmetic, check release ID, metric definition, unit, time window, deduplication key, and region set. EU and NA may combine only if both use healthy definition v3, the same 09:00 window, denominators refer to nonoverlapping observed tenants, and neither treats missing observations as healthy or unhealthy. Missing APAC enters a coverage table. It does not mean APAC had zero failures or zero tenants. If NA's window is actually 10:00, the system may report two time-qualified regional facts but cannot manufacture a single “83.3% at the same instant.”</p>
+<p><strong>Layer 3: derive claims only through valid operations.</strong> Before summing counts, establish disjointness. Recompute a combined rate from numerators and denominators rather than averaging percentages. An “improved” claim needs a baseline with the same measure and population. An “all” claim requires full coverage of the target universe. “X caused Y” needs causal evidence, not merely correlated trends. Each derived claim carries its formula, input claim IDs, scope, and a note about broader conclusions it does not support. For example, <code>U1=(100/120, EU∪NA observed, 09:00, v3, inputs:E1,N1)</code>. U1 implies neither global health nor safe_to_ship.</p>
+<p><strong>Layer 4: produce a sentence plan from publishable claims.</strong> Specify the user's question and audience before drafting. Give each sentence a contract: claim IDs, permitted quantifiers, mandatory qualifiers, citations, and disclosure level. A safe sentence could say, “At 09:00, among EU and NA tenants observed under definition v3, 100 of 120 were healthy (83.3%); APAC was not included, so a global rate is unavailable.” A release decision requires another sentence supported by the actual release gate: health, risk, approval, and unknown-effect checks. Given U1 alone, say “these health observations cannot by themselves establish that release is safe.”</p>
+<p><strong>Layer 5: verify each rendered sentence and project it to the reader.</strong> After generation, ask which input supports each number, whether predicate and quantifier stay inside the claim scope, and whether time and audience restrictions remain visible. “83.3% of observed EU and NA tenants were healthy” can pass. “Global health was 83.3%” fails on coverage. “Safe to ship” fails for lack of a release contract. “90% of customers were healthy” fails because tenants became customers. The verifier should not rely on prose merely sounding cautious; it compares structured claims, derivation rules, and final text. If a sentence cannot be parsed reliably, use an independent reviewer or fall back to a narrower explicit template.</p>
+<pre><code>claims = ingest_workers_with_provenance(results)
+compatible = align(claims, entity, metric, definition, window, population)
+derived = derive_only_with_valid_rules(compatible)
+coverage = compare_observed_to_target_population(derived)
+sentences = render_with_required_qualifiers(derived, coverage, audience)
+for sentence in sentences:
+  assert traceable_claims(sentence)
+  assert no_scope_or_quantifier_expansion(sentence)
+  assert permitted_for_audience(sentence)
+publish(sentences_or_explicit_unknowns)</code></pre>
+<p>This is a compilation chain from evidence to atomic claims, derived claims, and sentences. An LLM can help extract fields, propose wording, and improve readability. Explicit runtime rules or independent review govern denominator aggregation, quantifier expansion, and audience permission. If the user asks for a genuinely global value and APAC is missing, the right output identifies the gap and next evidence needed; it does not retitle the EU+NA result.</p></div>
+      </section>
+      <section class="lesson-section" id="mathematics-en" data-section-id="mathematics">
+        <header class="section-label"><span>04</span><h2>Essential mathematics: why averaging percentages fails</h2></header>
+        <div class="section-copy"><p>Let <code>h_i</code> be the healthy count in region i, <code>n_i</code> its observed tenant count, and <code>r_i=h_i/n_i</code> its rate. If regional populations do not overlap and their definitions and time windows match, the combined rate is <code>r_union=(Σh_i)/(Σn_i)</code>. In our case EU has <code>h_E=90,n_E=100</code>; NA has <code>h_N=10,n_N=20</code>. Hence <code>r_union=100/120≈83.3%</code>. The naive <code>(90%+50%)/2=70%</code> assigns equal weight to samples of 100 and 20. Engineering consequence: a tool that returns rates without numerators and denominators does not provide enough data for an agent to invent an “overall rate.”</p>
+<p>The combined number still has a coverage limit. Let <code>T</code> be the target universe in the user's question and <code>O</code> the observed, deduplicated tenant set. Only evidence that <code>O=T</code> permits calling <code>r_union</code> the rate for that whole universe. Otherwise it belongs only to O. With APAC unobserved, <code>O⊂T</code>. The subset symbol means EU+NA observations are smaller than the global target; it says nothing about APAC's health rate. If even the size of T is unknown, a neat-looking coverage percentage cannot substitute for the missing population definition.</p>
+<p>In logical notation, <code>E1∧N1 ⊭ GlobalHealthy(R-17)</code>. Both regional claims can be true without entailing a global claim. <code>⊭</code> means “does not follow from.” To derive a global rate, we also need complete coverage of APAC and other regions, compatible definitions, and a common time basis. A “safe to ship” judgment needs additional decision predicates. This notation is simply a checklist of the premises required by one final sentence.</p></div>
+      </section>
+      <section class="lesson-section" id="implications-en" data-section-id="implications">
+        <header class="section-label"><span>05</span><h2>Implications for agent systems</h2></header>
+        <div class="section-copy"><p>A final answer needs an intermediate representation rather than piping worker prose directly into a summarizer. The input claim IDs, derivation, qualifiers, and audience permission for every released sentence should be traceable. Missing fields block overstrong conclusions without blocking narrower true statements. A useful answer often says, “We can establish 83.3% among observed EU and NA tenants; APAC data is missing,” rather than supplying a fictitious complete global number.</p>
+<p>Separate numeric computation from semantic wording. Deterministic logic handles counts, weighted rates, set deduplication, and coverage. An LLM may suggest a reader-friendly sentence but cannot change the claim type. If it writes “all customers,” a post-generation check should catch <code>tenant</code> becoming <code>customer</code> and reject or narrow the sentence. On audience permissions, an internal derivation does not automatically permit releasing its internal inputs or a sensitive value inferred from them to an external reader.</p>
+<p>Evaluation should move from “the answer sounds plausible” to per-sentence postconditions: numbers can be recomputed, scope is not widened, time is preserved, quantifiers have coverage evidence, disclosure is allowed, and unknowns remain explicit. The next part will use this base to handle genuine conflicts between workers, measure verifier false accepts and false rejects, and address generator/verifier errors that share one source.</p></div>
+      </section>
+      <section class="lesson-section" id="tradeoffs-en" data-section-id="tradeoffs">
+        <header class="section-label"><span>06</span><h2>Trade-offs and failure modes</h2></header>
+        <div class="section-copy"><p>A claim schema that is too coarse lets final prose substitute “tenants/users,” “observed/all,” or “then/now.” One that is too detailed raises worker integration and maintenance costs. Require full fields for high-impact conclusions first; background statements may allow looser citation. Once a sentence uses quantifiers or judgments such as “global,” “all,” “declined,” or “safe,” it must carry the corresponding proof. Syntax validation is a low-level check. Semantic type and coverage matter more.</p>
+<p>An overconservative compiler may never produce a useful synthesis, leaving readers with fragments. An aggressive one treats every gap as a default to infer. A better compromise is progressive assertion: state the narrowest supported scope first, then say what is missing and which observation would resolve it. If regional denominators overlap and cannot be deduplicated, failure to compute a combined rate is no reason to hide still-valid regional observations.</p>
+<p>“All sources agree” does not establish a global result. Several workers may cover the same observed subset or copy one upstream report. Provenance deduplication, coverage, and permission need separate checks. A related risk is that generator and reviewer share the same compressed summary and both omit APAC. Independent checking should see the original claim envelopes and user question, not only the generator's draft.</p></div>
+      </section>
+      <section class="lesson-section" id="takeaways-en" data-section-id="takeaways">
+        <header class="section-label"><span>07</span><h2>Reusable judgments</h2></header>
+        <div class="section-copy"><ol><li>Correct subtask claims do not entail a correct summary sentence; the sentence is a new claim requiring proof.</li><li>Rate aggregation retains numerators, denominators, deduplicated populations, compatible definitions, and a common time window.</li><li>Words such as “global,” “all,” “improved,” and “safe to ship” each add premises that local data cannot supply automatically.</li><li>Bind final sentences to sources, derivations, qualifiers, and audience permission. Removing evidence cannot leave a stronger conclusion behind.</li><li>When data is missing, state the narrow supported result first, then identify the gap and next evidence needed.</li></ol></div>
+      </section>
+      <section class="lesson-section" id="sources-en" data-section-id="sources">
+        <header class="section-label"><span>08</span><h2>Sources and evidence boundaries</h2></header>
+        <div class="section-copy"><ul><li><a href='https://www.w3.org/TR/vocab-data-cube/'>W3C RDF Data Cube Vocabulary</a>: a specification reference for statistical observation dimensions, measures, and attributes. The claim schema here is editorial design.</li><li><a href='https://www.w3.org/TR/prov-dm/'>W3C PROV-DM</a>: a specification reference for provenance relationships between claims and source activities. Source existence does not by itself grant publication permission.</li><li><a href='https://arxiv.org/abs/2305.14251'>Min et al., FActScore</a>: authors propose fine-grained atomic factuality evaluation for long text and report experiments; it does not establish correct weighting, scope, or audience permission here.</li><li><a href='https://arxiv.org/abs/2403.18802'>Wei et al., Long-form factuality in large language models</a>: author-reported research on long-form factuality evaluation; the sentence contract and product gate in this article are editorial analysis.</li><li><a href='https://www.postgresql.org/docs/current/functions-aggregate.html'>Official PostgreSQL Aggregate Functions documentation</a>: a product reference for deterministic aggregation operations; task contracts still supply business denominators and coverage premises.</li></ul><p>Links were checked for accessibility on 2027-01-01. R-17, EU/NA/APAC figures, E1/N1/U1, and pseudocode are original teaching examples. The 83.3% is example arithmetic, not a real product metric; “safe to ship” gating is editorial system design.</p></div>
+      </section>
+      <section class="lesson-section" id="continuity-en" data-section-id="continuity">
+        <header class="section-label"><span>09</span><h2>What is complete and where we continue</h2></header>
+        <div class="section-copy"><p><strong>Completed today:</strong> worker outputs became atomic claims carrying numerator, denominator, population, time, definition, provenance, and audience. Weighted summaries were derived only after deduplication and matching definitions and windows. Words such as “global,” “all,” and “safe to ship” created new proof obligations. Sentence contracts preserved qualifiers and citations.</p><p><strong>Still open:</strong> when two workers genuinely conflict on the same scope, when to reread, report disagreement, or stop; how a sentence-level verifier avoids sharing the generator's mistake; and how paired scope, time, denominator, and audience cases measure false acceptance, false rejection, and final answer quality.</p><p><strong>Next starting point:</strong> give R-17's NA worker two different revisions for the same metric to create a genuine conflict, then build sentence verification, an audience release gate, and evaluation. This series continues tomorrow with part 2/2.</p></div>
+      </section>
+    </article>
+    <nav class="issue-nav" aria-label="Issue navigation"><a href="2026-12-31.html"><span data-nav-language="zh">← 上一篇</span><span data-nav-language="en" hidden>← Previous</span><strong data-nav-language="zh">撤回成功、草稿未存：Agent 该把补偿任务算完成吗？</strong><strong data-nav-language="en" hidden>Withdrawal Succeeded, but the Draft Was Not Saved. Is Recovery Complete?</strong></a><span></span></nav>
+  </main>
+  <script>
+(() => {
+  const switches = [...document.querySelectorAll("[data-set-language]")];
+  const lessons = [...document.querySelectorAll(".lesson[data-language]")];
+  function nearestSectionId() {
+    const visibleLesson = lessons.find((lesson) => !lesson.hidden);
+    if (!visibleLesson) return null;
+    const sections = [...visibleLesson.querySelectorAll("[data-section-id]")];
+    return sections.sort((a, b) => Math.abs(a.getBoundingClientRect().top - 100) - Math.abs(b.getBoundingClientRect().top - 100))[0]?.dataset.sectionId || null;
+  }
+  function setLanguage(language, preserveSection = false) {
+    if (!lessons.length) return;
+    const sectionId = preserveSection ? nearestSectionId() : null;
+    lessons.forEach((lesson) => { lesson.hidden = lesson.dataset.language !== language; });
+    document.querySelectorAll("[data-nav-language]").forEach((node) => { node.hidden = node.dataset.navLanguage !== language; });
+    switches.forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.setLanguage === language)));
+    document.documentElement.lang = language === "zh" ? "zh-CN" : "en";
+    try { localStorage.setItem("ai-agent-deep-dive-language", language); } catch {}
+    if (sectionId) lessons.find((lesson) => lesson.dataset.language === language)?.querySelector('[data-section-id="' + sectionId + '"]')?.scrollIntoView({ block: "start" });
+  }
+  if (lessons.length) {
+    let stored = "zh";
+    try { stored = localStorage.getItem("ai-agent-deep-dive-language") || "zh"; } catch {}
+    setLanguage(stored === "en" ? "en" : "zh");
+    switches.forEach((button) => button.addEventListener("click", () => setLanguage(button.dataset.setLanguage, true)));
+  }
+  const search = document.querySelector("#archive-search");
+  if (search) search.addEventListener("input", () => {
+    const query = search.value.trim().toLowerCase();
+    const cards = [...document.querySelectorAll("[data-searchable]")];
+    let visible = 0;
+    cards.forEach((card) => { card.hidden = Boolean(query) && !card.dataset.searchable.includes(query); if (!card.hidden) visible += 1; });
+    const empty = document.querySelector(".empty-state");
+    if (empty) empty.hidden = visible !== 0;
+  });
+})();
+</script>
+</body>
+</html>
