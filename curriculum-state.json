@@ -1,7 +1,8 @@
 {
-  "generatedAt": "2027-01-01",
-  "latestIssueDate": "2027-01-01",
+  "generatedAt": "2027-01-02",
+  "latestIssueDate": "2027-01-02",
   "completedTopics": [
+    "agent-answer-composition-conflict-verification-audience-gate",
     "agent-compensation-execution-graph-idempotency-acceptance",
     "agent-goal-revision-selective-fact-reuse-dependency-replanning",
     "agent-tool-candidate-budget-verification-wrong-effect-evaluation",
@@ -55,6 +56,7 @@
     "llm-prefill-decode-kv-cache"
   ],
   "completedSeries": [
+    "agent-answer-composition-internals",
     "agent-compensation-authority-internals",
     "goal-revision-barrier-internals",
     "tool-candidate-selection-internals",
@@ -108,6 +110,13 @@
     "llm-foundations"
   ],
   "history": [
+    {
+      "date": "2027-01-02",
+      "topicId": "agent-answer-composition-conflict-verification-audience-gate",
+      "seriesId": "agent-answer-composition-internals",
+      "part": 2,
+      "complete": true
+    },
     {
       "date": "2027-01-01",
       "topicId": "agent-answer-composition-typed-claims-quantifier-scope",
@@ -872,26 +881,5 @@
       "complete": false
     }
   ],
-  "pendingSeries": {
-    "id": "agent-answer-composition-internals",
-    "nextPart": 2,
-    "established": {
-      "zh": [
-        "最终答复的每句话都是新主张，须由带类型的原子主张与合法推导支持",
-        "率的聚合需要分子分母、无重叠群体、相同定义与共同时间窗；局部观测不自动升级为全球",
-        "全局量词、趋势和发布建议各自增加覆盖、基线或决策门前提",
-        "句子必须保留来源、范围、时间限定与受众许可；证据移除不能留下更强结论"
-      ],
-      "en": [
-        "Every final-answer sentence is a new claim supported by typed atomic claims and valid derivations",
-        "Rate aggregation needs numerators, denominators, disjoint populations, matching definitions, and a common window; local observations do not become global by default",
-        "Global quantifiers, trends, and release recommendations each add coverage, baseline, or decision-gate premises",
-        "Sentences retain provenance, scope, time qualifiers, and audience permission; removing evidence cannot leave a stronger conclusion"
-      ]
-    },
-    "next": {
-      "zh": "第 2/2 篇从 R-17 NA 同指标不同 revision 的真实冲突出发：句子级核验器、受众发布门、相关误差与成对评测。",
-      "en": "Part 2/2 starts with conflicting revisions of the R-17 NA metric: sentence-level verification, audience release gates, correlated errors, and paired evaluation."
-    }
-  }
+  "pendingSeries": null
 }
